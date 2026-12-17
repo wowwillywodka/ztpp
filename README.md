@@ -124,13 +124,22 @@ Remap gameplay actions under **Options → Controls**. For console commands see 
 - **Game → Game Speed** sets the simulation rate. New profiles start at **12 Hz**.
   **Video → Frame Limit** controls rendering separately, from 5 to 60 FPS, with a default of 15.
   For smoother motion at the same gameplay speed, leave Game Speed at 12 Hz and try 60 FPS.
-- **Video → Mega Scaling** interpolates positions and sizes of enemies, scenery and pickups
-  between ticks while keeping pixel edges sharp. It is off by default.
 - **Video → Aspect** offers 4:3, square pixels, 16:10 and stretch. The window fits the selected
   aspect ratio automatically. The separate render scale setting has been removed.
 - **Game → Enemy Count** defaults to **Original**, which tracks the first unsecured floor.
   **Current Floor** includes dormant enemies on your floor. Clearance and passwords follow the same rules in both modes.
 - **Game → Inventory** lets you switch between the original five slots and unlimited inventory.
+
+### Mega Scaling
+
+**Video → Mega Scaling** approximates how enemies, scenery and pickups might have moved
+and scaled if Zero Tolerance had been released on Mega CD and used its built-in graphics
+chip for these effects. The implementation draws on experiments with an AI-assisted port
+of **Zero Tolerance Underground** to Mega CD.
+
+Set **Video → Frame Limit** to **15 FPS** in ZTPP for a close match to the experimental
+Mega CD port. Mega Scaling also works at higher frame rates, where movement and scaling
+become much smoother while pixel edges stay sharp. The mode is off by default.
 
 ## Audio
 
@@ -423,14 +432,25 @@ SeregaZ и все три таблицы уровней ZMAP. Успешная п
 - **Игра → Скорость игры** задаёт частоту игровой логики. Для новых профилей это **12 Гц**.
   **Видео → Лимит кадров** задаёт частоту отрисовки от 5 до 60 FPS, по умолчанию 15.
   Чтобы сделать движение плавнее и сохранить темп игры, оставьте 12 Гц и попробуйте 60 FPS.
-- **Видео → Mega Scaling** плавно меняет положение и размер врагов, декораций и предметов
-  между игровыми тиками. Пиксели остаются чёткими. По умолчанию режим выключен.
 - **Видео → Формат экрана** позволяет выбрать 4:3, квадратные пиксели, 16:10 или растяжение.
   Размер окна подбирается автоматически. Отдельная настройка масштаба рендеринга убрана.
 - **Игра → Враги на HUD** по умолчанию показывает врагов на первом незачищенном этаже.
   Режим **Текущий этаж** учитывает всех врагов на этаже игрока, включая ещё не обнаруженных.
   Правила зачистки и выдачи паролей одинаковы в обоих режимах.
 - **Игра → Инвентарь** позволяет выбрать пять слотов, как в оригинале, или снять ограничение.
+
+### Mega Scaling
+
+Режим **Видео → Mega Scaling** даёт примерное представление о том, как выглядели бы
+перемещение и масштабирование врагов, декораций и предметов, если бы Zero Tolerance вышла
+на Mega CD и использовала для этого встроенный графический чип консоли. В основе режима
+лежат результаты экспериментов с портом **Zero Tolerance Underground** на Mega CD,
+созданным с помощью ИИ.
+
+Чтобы получить результат, очень близкий к экспериментальному порту на Mega CD, установите
+в ZTPP лимит **15 FPS** в разделе **Видео → Лимит кадров**. Mega Scaling работает и при
+более высокой частоте кадров. Движение и масштабирование становятся гораздо плавнее,
+а пиксели остаются чёткими. По умолчанию режим выключен.
 
 ## Звук
 
