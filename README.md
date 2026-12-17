@@ -19,7 +19,7 @@ stairs, elevators and the Underground subway sequence.
 
 ![Zero Tolerance in ZTPP with the original HUD, radar and inventory](screenshot.png)
 
-[Quick start](#quick-start) · [ROMs and saves](#roms-and-saves) · [Keyboard and mouse](#keyboard-and-mouse) · [Display](#display-and-gameplay) · [Audio](#audio) · [Gamepads](#gamepads)
+[Quick start](#quick-start) · [ROMs and saves](#roms-and-saves) · [Keyboard and mouse](#keyboard-and-mouse) · [Display](#display-and-gameplay) · [Audio](#audio) · [Gamepads](#gamepads) · [Project goals](#project-goals)
 
 ## Quick start
 
@@ -196,6 +196,12 @@ Changes save immediately to `ztpp_gamepad.ini` in the working directory (macOS a
 bundle uses `~/Library/Application Support/ztpp`). All ROMs share this file. Optional
 extra SDL mappings are read from `gamecontrollerdb.txt` in that directory at startup.
 
+## Project goals
+
+- Online co-op for up to **8 players**.
+- Support for **Beyond Zero Tolerance**.
+- A customizable fullscreen mode.
+
 ## Build from source
 
 Use a C++17 compiler, CMake 3.16 or later and SDL2.
@@ -273,6 +279,7 @@ and a fork of BlastEm to check specific scenarios.
 
 ## Acknowledgements
 
+- **DarthNuts088** and **Зиз** — for supporting my work.
 - **Smoke** — the **BZTEdit** editor and map cell icons.
 - **alex-west** — **zmap-tools** (ZMAP level format and ZT texture-bank references).
 - **Firewing** & **Lurler** — **ZTEdit** / its modified version (ZMAP format).
@@ -305,7 +312,7 @@ ZTPP — порт **Zero Tolerance** и **Zero Tolerance Underground** с Sega M
 
 ![Zero Tolerance в ZTPP с оригинальной приборной панелью, радаром и инвентарём](screenshot.png)
 
-[Быстрый старт](#быстрый-старт) · [Сохранения](#rom-и-сохранения) · [Клавиатура и мышь](#клавиатура-и-мышь) · [Изображение](#изображение-и-игровой-процесс) · [Звук](#звук) · [Геймпады](#геймпады)
+[Быстрый старт](#быстрый-старт) · [Сохранения](#rom-и-сохранения) · [Клавиатура и мышь](#клавиатура-и-мышь) · [Изображение](#изображение-и-игровой-процесс) · [Звук](#звук) · [Геймпады](#геймпады) · [Цели проекта](#цели-проекта)
 
 ## Быстрый старт
 
@@ -495,6 +502,12 @@ X или Delete очищает выбранное назначение. У бы�
 папке (для macOS .app в `~/Library/Application Support/ztpp`). При запуске из этой
 же папки загружается необязательный файл дополнительных раскладок SDL `gamecontrollerdb.txt`.
 
+## Цели проекта
+
+- Кооперативная игра по сети для **8 игроков**.
+- Поддержка **Beyond Zero Tolerance**.
+- Настраиваемый полноэкранный режим.
+
 ## Сборка из исходников
 
 Понадобятся компилятор с поддержкой C++17, CMake версии 3.16 или новее и SDL2.
@@ -571,6 +584,7 @@ docker run --rm -v "$PWD/roms:/roms" -v "$PWD/out:/out" ztpp "/roms/your.gen" --
 
 ## Благодарности
 
+- **DarthNuts088** и **Зиз** — за поддержку моей деятельности.
 - **Smoke** — редактор **BZTEdit** и иконки клеток карты.
 - **alex-west** — **zmap-tools** (формат уровней ZMAP и банки текстур ZT).
 - **Firewing** и **Lurler** — **ZTEdit** / его модифицированная версия (формат ZMAP).
