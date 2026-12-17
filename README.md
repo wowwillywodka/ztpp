@@ -1,38 +1,59 @@
-# ztpp 0.8.1 — Zero Tolerance port (C++ / SDL2)
+<a id="english"></a>
 
-[What's new in the 0.8.1 release candidate](CHANGELOG.md#english)
+# ZTPP 0.8.1 — Zero Tolerance
 
-A from-scratch reimplementation of **Zero Tolerance** (Sega Mega Drive / Genesis, 1994) in
-C++/SDL2 — a first-person engine rebuilt from behaviour, not a decompilation. Work in progress.
+[Русская версия](#руководство) · [Changelog](CHANGELOG.md#english) · [Build from source](#build-from-source) · [Report a bug](#report-a-bug)
 
-> 🎮 **The ztpp 0.8 demo is out.** Download it from the
-> [demo-v0.8 GitHub Release](https://github.com/wowwillywodka/ztpp/releases/tag/demo-v0.8).
+ZTPP is a C++17 and SDL2 port of **Zero Tolerance** and **Zero Tolerance Underground**
+for the Sega Mega Drive / Genesis. It recreates the original first-person view, cockpit HUD,
+combat and campaigns, with optional improvements for modern displays and controls.
 
-![ztpp running in reference mode — the original Zero Tolerance cockpit HUD](screenshot.png)
+**0.8.1 is a release candidate.** This README covers the source in this branch.
+The [0.8 demo download](https://github.com/wowwillywodka/ztpp/releases/tag/demo-v0.8)
+is an earlier build.
 
-*Reference mode — the original ZT cockpit HUD with the first-person view, radar and inventory (macOS build).*
+Highlights in **0.8.1** include the German edition, Russian translations and menus,
+ZT level hacks, remappable gamepads, Mega Scaling, Dual YM2612 and custom music.
+The [changelog](CHANGELOG.md#english) also covers fixes to enemy behaviour, weapons,
+stairs, elevators and the Underground subway sequence.
 
-> Created with heavy use of **Claude (Anthropic's AI)** — the reverse-engineering,
-> analysis, and most of the implementation were done together with it.
+![Zero Tolerance in ZTPP with the original HUD, radar and inventory](screenshot.png)
 
-> ZTPP supports **Zero Tolerance** (US/EU Rev A and German editions) and **Zero Tolerance Underground** 1.5.
-> Beyond Zero Tolerance prototypes are [planned](#planned).
+[Quick start](#quick-start) · [ROMs and saves](#roms-and-saves) · [Keyboard and mouse](#keyboard-and-mouse) · [Display](#display-and-gameplay) · [Audio](#audio) · [Gamepads](#gamepads)
 
-> Development is intentionally **very slow-paced** — this is a hobby project.
+## Quick start
 
-> Development and gameplay testing primarily use macOS. Linux and Windows still need
-> gameplay testing on real hardware.
+1. ROMs are not included. ZTPP scans `.gen`, `.bin` and `.md` files next to the executable.
+   The interleaved `.smd` format is unsupported.
+2. Start `ztpp` without arguments to open the launcher. Select a ROM from the list,
+   use **Browse** or drop a file into the window. Choose the interface language and audio settings.
+3. Press **Play**. During gameplay, press **Esc** for the menu. In **Options**, use
+   **Tab** and **Shift+Tab** to change pages, the arrow keys to adjust settings and **Enter** to confirm.
 
-## Demo release 0.8
+To skip the launcher, pass the ROM path as the first argument.
 
-The demo supports the original **Zero Tolerance (ZT)** and **Zero Tolerance Underground (ZTU)**.
-Both games can be completed from start to finish.
+```bash
+./ztpp "path/to/game.gen"
+```
 
-**Passwords are not fully implemented yet.** Use in-game save files to keep progress; save-file
-compatibility with future versions is not guaranteed.
+## ROMs and saves
 
-**ROMs are not included.** Put your legally obtained original ROM files next to `ztpp`, then select
-the game in the launcher. You can also use **Browse** or drag and drop.
+Both campaigns are playable from start to finish. The launcher identifies the ROM by its contents.
+
+| Game | Profile folder |
+| --- | --- |
+| Zero Tolerance (USA, Europe) Rev A | `profiles/zt/` |
+| Zero Tolerance (German), revisions `-00` and `-02` | `profiles/zt_german/` |
+| Zero Tolerance Underground 1.5 | `profiles/ztu/` |
+| Supported Russian translations and ZT level hacks | `profiles/hacks/<SHA-256>/` |
+
+Each profile holds game settings, **five numbered saves and one quicksave**.
+Portable builds use the current working directory for profiles and shared settings.
+If you launch from a terminal, run the program from the same directory each time.
+The macOS app bundle uses `~/Library/Application Support/ztpp/`.
+
+Keep a copy of your saves when upgrading. Compatibility across versions is not guaranteed.
+Use in-game saves for ongoing campaigns while password support is still being verified.
 
 ### Interface language
 
@@ -68,9 +89,9 @@ which the translation's floor table accidentally maps to deck 1.
 
 ### ZT level hacks
 
-The launcher checks the original ZT Rev A, German and ZTU 1.5 ROMs by SHA-256. For a modified ZT Rev A
-ROM, it checks the 2 MiB layout and all three ZMAP signatures. ZTU hacks and Beyond Zero Tolerance
-are disabled. A compatible layout does not guarantee a playable campaign.
+The launcher checks original ROMs and known translations by SHA-256. For modified ZT ROMs,
+it checks the Rev A header, the standard 2 MiB or extended SeregaZ layout and all three ZMAP
+level tables. Passing these checks does not guarantee a playable campaign.
 
 1. Put the ROM next to `ztpp`, in `hacks/` or in `hacks/zt/`, or open it directly in the launcher.
 2. Select the ROM, tick **Level Hack** (H in the SDL launcher), press **Play** and confirm the warning.
@@ -78,19 +99,52 @@ are disabled. A compatible layout does not guarantee a playable campaign.
 3. After the game starts, you can reopen that ROM without confirmation. Renaming or moving it keeps
    the same saves. Changing any byte gives it a new profile and requires confirmation again.
 
-Each hack has its own settings and saves in `profiles/hacks/<SHA-256>/`. The original games keep
-`profiles/zt/`, `profiles/zt_german/` and `profiles/ztu/`. Delete only `level_hack.ok` in a hack's profile to ask again.
-Diagnostic dumps do not record approval.
+To restore the warning for a hack, remove only `level_hack.ok` from its profile.
+Diagnostic dumps do not record approval. Beyond Zero Tolerance prototypes and ZTU level hacks
+are currently unsupported.
 
-The macOS release archives are self-contained: they include SDL2 and SDL3, so end users do **not**
-need Homebrew or a separate SDL installation. Run `./ztpp` from Terminal. The Intel build was also
-tested on Apple Silicon through Rosetta 2.
+## Keyboard and mouse
 
-Found a bug, startup issue, or have an idea? Please [open an issue](https://github.com/wowwillywodka/ztpp/issues/new).
-Include the OS and version, CPU architecture, ROM used, steps to reproduce, and a screenshot or log
-when possible.
+| Action | Default input |
+| --- | --- |
+| Move forward / back, strafe left / right | W / S, A / D |
+| Turn | Mouse or ← / → |
+| Fire | Left mouse button or Space |
+| Jump / crouch | J / C |
+| Previous / next item | Z / X or mouse wheel |
+| Map / pause menu | Tab / Esc |
+| Quicksave / quickload | F5 / F9 |
+| Fullscreen / sound test | F11 / F2 |
+| Enter a password | P on the fighter selection screen |
 
-## Custom music
+Remap gameplay actions under **Options → Controls**. For console commands see [CONSOLE.md](CONSOLE.md).
+
+## Display and gameplay
+
+- **Game → Game Speed** sets the simulation rate. New profiles start at **12 Hz**.
+  **Video → Frame Limit** controls rendering separately, from 5 to 60 FPS, with a default of 15.
+  For smoother motion at the same gameplay speed, leave Game Speed at 12 Hz and try 60 FPS.
+- **Video → Mega Scaling** interpolates positions and sizes of enemies, scenery and pickups
+  between ticks while keeping pixel edges sharp. It is off by default.
+- **Video → Aspect** offers 4:3, square pixels, 16:10 and stretch. The window fits the selected
+  aspect ratio automatically. The separate render scale setting has been removed.
+- **Game → Enemy Count** defaults to **Original**, which tracks the first unsecured floor.
+  **Current Floor** includes dormant enemies on your floor. Clearance and passwords follow the same rules in both modes.
+- **Game → Inventory** lets you switch between the original five slots and unlimited inventory.
+
+## Audio
+
+Set volume, speech, music and sound hardware in the launcher or under **Options → Audio**.
+Each game profile keeps its own settings.
+
+- **Original YM2612** is the default. The emulated Z80 runs the GEMS driver from compatible Rev A ROMs.
+  Other drivers use the port's single-chip player.
+- **Dual YM2612** uses two chips and the port's sequencer for up to 12 FM voices.
+  Each active DAC uses one FM voice. Speech timing follows the audio clock in both modes.
+- In **Sound Test** (F2), **Enter** plays a selection, **Backspace** stops it and **D** switches
+  hardware. Switching restarts the FM track and clears sound effects.
+
+### Custom music
 
 Turn on **PCM MUSIC** in the launcher or **Options → Audio**. It defaults to off for each game.
 Keep **Sound** and **Music** on. Place the folders beside the executable or beside `ztpp.app`
@@ -105,7 +159,7 @@ For each segment the port tries `.mp3`, `.wav`, then `.ogg` (Vorbis) and loops t
 file. If none plays, that segment keeps its original ROM music. ZT uses `title` for its briefings
 as well. ZTU uses `briefing` for its briefings, including the subway intro. Both YM2612 modes support PCM MUSIC.
 
-With **PCM MUSIC** on, **PCM music volume** adjusts custom tracks from 0 to 100% of the master
+With **PCM MUSIC** on, **PCM Volume** adjusts custom tracks from 0 to 100% of the master
 volume. Each game remembers its own level, initially 33%. The slider leaves ROM music, speech
 and sound effects unchanged.
 
@@ -131,180 +185,163 @@ and Start submits the password.
 All four presets are editable. Select an action and press a button, pull a trigger or
 move a stick. Repeat the same input to swap conflicting assignments. X or Delete clears
 the selected binding. Quick save/load start unassigned. Reset restores the current preset.
-Modern mode uses analog movement and turning. Classic mode treats directions as digital.
+
+**Modern** uses analog movement and turning. Full stick travel reaches walking speed in two
+gameplay ticks. Changing direction carries that speed into a strafe. Release the stick to stop.
+**Classic** treats directions as buttons and retains the original acceleration and coasting.
+You can adjust dead zones, swap sticks and select a linear or quadratic response curve.
 The test page displays inputs and lets you try rumble on supported devices.
 
 Changes save immediately to `ztpp_gamepad.ini` in the working directory (macOS app
 bundle uses `~/Library/Application Support/ztpp`). All ROMs share this file. Optional
 extra SDL mappings are read from `gamecontrollerdb.txt` in that directory at startup.
 
-## Goal
-Build a port that is as **accurate to the original as possible** — reference-faithful to the Mega Drive
-game — plus modern **quality-of-life** features that don't change the game itself (rebindable controls,
-gamepad, save games, resolution / full-screen options, …). The game is playable start to finish —
-the **v0.8 demo is available now**.
+## Build from source
 
-## What works
-- **Options → Game → Enemy Count** defaults to **Original**, which tracks the first
-  unsecured floor. Choose **Current Floor** to count enemies on the player's floor,
-  including dormant enemies. Floor clearance, messages and passwords keep their original rules.
-- **Options → Video → Mega Scaling** enables subpixel movement and scaling for enemies,
-  scenery and pickups in ZT and ZTU. The scaler samples a single palette color per pixel
-  to keep sprites crisp. Set the frame limit above the gameplay tick rate to see
-  intermediate positions without changing game speed. The mode defaults to off.
-- Rendering as close to the original as possible, reconstructed from the reverse-engineered draw
-  algorithm (reference cockpit HUD, per-column CLUT shading, sprite scaling, panorama backgrounds)
-- Original player physics (ZT inertia, integer Mega-Drive movement path, knockback/stun, stances)
-- All 10 enemy types with byte-audited AI: attack cycles, telegraphs, walk-by-distance animation,
-  death sequences, stealth/darkness rolls, pack alerts — no artificial i-frames, ROM damage model
-- Bosses and the full episode-completion flow (briefings, MISSION CODE, gear carries over,
-  victory returns to the intro)
-- All weapons and items: cone auto-aim, distance damage curves, 5-slot inventory carousel,
-  consumable drain, vest, corpse looting
-- Stairs, elevators, doors, destructible & secret walls, explosions and chain detonations
-- The background sniper on the rooftops (building overlay, ricochets, rocket tracer kill)
-- "Sky walls": station windows and roof parapets swallow shots, the laser sight aims through them
-- Character selection (perks, DECEASED cards), boot intro (SEGA / Accolade / Technopop / title),
-  cutscenes, pause map (TAB)
-- Sound through a **YM2612 / YM3438** chip emulator: GEMS music (FM/PSG/DAC), PCM voice samples,
-  per-event SFX
-- Set sound, music, volume, voice on/off and YM2612 mode in the ROM launcher before pressing
-  **Play**. The game saves these settings per build on exit. Closing the launcher discards edits.
-- In **Options**, use ↑/↓ to select a row, ←/→ to adjust a value and Enter to confirm.
-  Tab and Shift+Tab switch pages. You can also click the arrows, +/− or the scale below a value.
-- **Options → Audio** defaults to **Original YM2612**. With the Rev A driver the Z80 executes
-  GEMS from your ROM. Other drivers use the single-chip player. **Dual YM2612** uses the
-  port sequencer, up to 12 FM voices and two DACs. Each active DAC occupies one FM voice.
-  In Sound Test (F2), press Enter to play, D to switch hardware, Backspace to stop.
-  Switching restarts the current FM song and clears effects. Speech uses the ROM word delays on the audio clock, independent of simulation and rendering rates.
-- Save/load (6 slots + quick), rebindable controls (4 presets), GZDoom-style console
-- Mouse control with adjustable sensitivity and smooth camera turning (frame-interpolated view
-  with a default simulation rate of 12 Hz)
-- Optional unlimited inventory (the original 5-slot carousel stays the default)
-- ROM launcher (native on macOS, SDL fallback everywhere; Win32/GTK best-effort)
-- **Zero Tolerance Underground** — playable from start to finish
+Use a C++17 compiler, CMake 3.16 or later and SDL2.
 
-## Not done yet
-- The password system (ROM-compatible encode/decode and entry screen exist, but open questions remain)
-- A fully fixed-point render path (the math is float today, verified against MAME within 0.1%)
-- There are still some discrepancies with the original here and there — behaviour keeps being
-  verified against the disassembly and MAME and fixed as they are found
-- Minor polish: elevator blue-void edge cases, exact flashlight ramp, small HUD discrepancies
+| Platform | SDL2 setup |
+| --- | --- |
+| macOS | `brew install sdl2` |
+| Debian / Ubuntu | `sudo apt install libsdl2-dev`. Add `libgtk-3-dev` and `pkg-config` for the GTK launcher. |
+| Windows | `vcpkg install sdl2` or `pacman -S mingw-w64-x86_64-SDL2` in MSYS2 MinGW64 |
 
-## Planned
-- Full support for **Beyond Zero Tolerance** (June & July prototypes);
-  finishing **Zero Tolerance Underground**
-- A "what if the game had shipped on Sega CD / 32X" mode — a purely visual what-if on the more capable
-  hardware; gameplay and mechanics stay identical to the original.
+Download `ym3438.c` and `ym3438.h` from [Nuked-OPN2](https://github.com/nukeykt/Nuked-OPN2)
+into [src/opn2/](src/opn2/). The Z80 core and music decoders are included.
+Run these commands from the repository root.
 
-## Requirements
-- A C++17 compiler and **CMake ≥ 3.16**
-- **SDL2**:
-  - macOS: `brew install sdl2`
-  - Linux (Debian/Ubuntu): `sudo apt install libsdl2-dev`
-  - Windows: vcpkg (`vcpkg install sdl2`) or MSYS2 (`pacman -S mingw-w64-x86_64-SDL2`)
-- **Nuked-OPN2** chip core — **not bundled**. Download `ym3438.c` and `ym3438.h` from
-  <https://github.com/nukeykt/Nuked-OPN2> into [`src/opn2/`](src/opn2/) (see the note there).
-- **Your own copy of the ROM.** It is **not** included — you supply the file yourself. No game data
-  ships in this repo.
-
-## Build
-> The gamepad test ran with virtual controllers on macOS (Apple Silicon and Intel via Rosetta)
-> and Linux (Ubuntu 24.04, SDL launcher). Windows x64 was cross-compiled with MinGW.
-
-1. **Install SDL2** — `brew install sdl2` (Linux/Windows: see [Requirements](#requirements)).
-2. **Add the Nuked-OPN2 chip core** (LGPL-2.1, *not* bundled): download `ym3438.c` and `ym3438.h`
-   from <https://github.com/nukeykt/Nuked-OPN2> into [`src/opn2/`](src/opn2/).
-3. **Configure & build:**
-   ```bash
-   cmake -B build
-   cmake --build build --parallel
-   ```
-   On macOS you can instead just run `./build.sh` — it does both steps.
-
-The project is built as **several translation units** (`src/`, `src/rom/`, `src/render/`) rather than one
-unity file, so incremental rebuilds are quick and `--parallel` speeds up a clean build. Sources are globbed
-with `CONFIGURE_DEPENDS`, so adding or removing a `.cpp` is picked up on the next build without re-running
-`cmake` by hand.
-
-The resulting binary is `build/ztpp` (see [Run](#run) below).
-On Windows pass your toolchain, e.g. `cmake -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`.
-
-### Docker (optional)
-A `Dockerfile` builds it reproducibly (Linux container, fetches Nuked-OPN2 for you):
 ```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+cd build
+./ztpp
+```
+
+On macOS, `./build.sh` also builds the executable. With vcpkg, add
+`-DCMAKE_TOOLCHAIN_FILE="<vcpkg>/scripts/buildsystems/vcpkg.cmake"` to the configure command.
+Visual Studio normally places the executable in `build/Release/ztpp.exe`.
+
+### Tests
+
+Enable tests from the repository root. Substitute your own files for the sample paths.
+The available tests depend on the supplied ROMs. Install Python 3 for the level hack and PCM music tests.
+
+```bash
+cmake -S . -B build-tests -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release \
+  -DZTPP_TEST_ROM="/roms/zt.gen" -DZTPP_TEST_ZTU_ROM="/roms/ztu.bin" \
+  -DZTPP_TEST_GERMAN_ROM="/roms/ZEROTOL.BIN" -DZTPP_TRANSLATION_DIR="/roms/zt_rus_roms"
+cmake --build build-tests --config Release --parallel
+cd build-tests
+ctest -C Release --output-on-failure
+```
+
+### Headless rendering
+
+From the executable directory, run `./ztpp "path/to/game.gen" --dump frame.ppm` to render
+one frame without a window. The [Dockerfile](Dockerfile) fetches Nuked-OPN2 during the build.
+For Docker, run the commands below from the repository root.
+
+```bash
+mkdir -p out
 docker build -t ztpp .
 docker run --rm -v "$PWD/roms:/roms" -v "$PWD/out:/out" ztpp "/roms/your.gen" --dump /out/frame.ppm
 ```
-(The interactive window needs OS-specific X11/Wayland forwarding; headless `--dump` works as-is.)
 
-## Run
-```bash
-./build/ztpp "path/to/Zero Tolerance (ROM).gen"
-```
-Headless render of one frame (no window): `./build/ztpp <rom> --dump out.ppm`.
-Controls and the in-game console are documented in [`CONSOLE.md`](CONSOLE.md).
+## Report a bug
+
+[Open an issue](https://github.com/wowwillywodka/ztpp/issues/new) with the port version,
+OS, CPU architecture, ROM edition or SHA-256, and steps to reproduce. For a visual issue,
+include the floor, viewing direction, Mega Scaling setting and a screenshot if possible.
+Please keep ROM files out of reports.
+
+Development and gameplay testing focus on macOS. Reports from Windows and Linux are welcome.
+Rendering and gameplay can still differ from the original. The project uses the disassembly
+and a fork of BlastEm to check specific scenarios.
 
 ## License
-- Port source code: **LGPL-2.1** — © **Willy Wodka**.
+
+- ZTPP © **Willy Wodka** · **LGPL-2.1**.
 - [superzazu/z80](src/z80/README.md) © Nicolas Allemand, [MIT](src/z80/LICENSE).
-- `src/opn2/ym3438.*` (Nuked-OPN2): **LGPL-2.1**, fetched separately, © Alexey Khokholov.
+- [PCM music decoders and their licenses](src/third_party/README.md).
+- `src/opn2/ym3438.*` (Nuked-OPN2), **LGPL-2.1**, fetched separately, © Alexey Khokholov.
 - *Zero Tolerance* and all its data/assets are © their respective rights holders and are **not** part
   of this repository.
 
 ## Related repositories
-- **ztextractor** — data inspection/extraction tool for the ROM: <https://github.com/wowwillywodka/ztextractor>
+
+- **ztextractor** — ROM data inspection and extraction tool · <https://github.com/wowwillywodka/ztextractor>
 
 ## Acknowledgements
-- **Smoke** — the **BZTEdit** editor; the map-cell icons used in the port come from it.
+
+- **Smoke** — the **BZTEdit** editor and map cell icons.
 - **alex-west** — **zmap-tools** (ZMAP level format and ZT texture-bank references).
 - **Firewing** & **Lurler** — **ZTEdit** / its modified version (ZMAP format).
 - **Dr MeFiSto** (<https://github.com/lab313ru>) — the Ghidra plugin for reverse-engineering Mega Drive games.
-- **realmonster** — GEMS tools (<https://github.com/realmonster/GEMS>); the port's understanding of GEMS sound is based on them.
+- **realmonster** — [GEMS tools](https://github.com/realmonster/GEMS) used to study the sound driver.
 - **ValleyBell** — GEMSPlay (GEMS PCM sample-bank format).
 - **Nuked-OPN2** by **nukeykt** — the YM2612 / YM3438 emulator used for sound playback.
 - **Claude (Anthropic)** — reverse-engineering, analysis, and most of the implementation.
 
 ---
----
 
 <a id="руководство"></a>
 
-# ztpp 0.8.1 — порт Zero Tolerance (C++ / SDL2)
+# ZTPP 0.8.1 — порт Zero Tolerance
 
-[Что нового в релиз-кандидате 0.8.1](CHANGELOG.md#русский)
+[English](#english) · [История изменений](CHANGELOG.md#русский) · [Сборка из исходников](#сборка-из-исходников) · [Сообщить об ошибке](#сообщить-об-ошибке)
 
-Реимплементация игры **Zero Tolerance** (Sega Mega Drive / Genesis, 1994) на C++/SDL2 с нуля —
-движок от первого лица, воссозданный по поведению (это **не** декомпиляция). В разработке.
+ZTPP — порт **Zero Tolerance** и **Zero Tolerance Underground** с Sega Mega Drive / Genesis
+на C++17 и SDL2. В нём воссозданы обе кампании, вид от первого лица, оригинальная приборная
+панель и боевая система. Для современных экранов и устройств ввода есть дополнительные настройки.
 
-> 🎮 **Вышла демоверсия ztpp 0.8.** Скачать её можно на
-> [странице релиза demo-v0.8 на GitHub](https://github.com/wowwillywodka/ztpp/releases/tag/demo-v0.8).
+**Версия 0.8.1 — релиз-кандидат.** Это руководство относится к исходникам в текущей ветке.
+По [ссылке на демоверсию 0.8](https://github.com/wowwillywodka/ztpp/releases/tag/demo-v0.8)
+доступна более ранняя сборка.
 
-![ztpp в reference-режиме — оригинальный кокпит-HUD Zero Tolerance](screenshot.png)
+В **0.8.1** добавлены немецкая версия, русские переводы и меню, поддержка хаков уровней ZT,
+настраиваемые геймпады, Mega Scaling, Dual YM2612 и своя музыка.
+В [истории изменений](CHANGELOG.md#русский) также описаны исправления поведения врагов,
+оружия, лестниц, лифтов и поездов в Underground.
 
-*Reference-режим — оригинальный кокпит-HUD ZT: вид от первого лица, радар и инвентарь (сборка на macOS).*
+![Zero Tolerance в ZTPP с оригинальной приборной панелью, радаром и инвентарём](screenshot.png)
 
-> Сделано при активном участии **Claude (ИИ от Anthropic)** — реверс-инжиниринг,
-> анализ и бо́льшая часть реализации выполнены вместе с ним.
+[Быстрый старт](#быстрый-старт) · [Сохранения](#rom-и-сохранения) · [Клавиатура и мышь](#клавиатура-и-мышь) · [Изображение](#изображение-и-игровой-процесс) · [Звук](#звук) · [Геймпады](#геймпады)
 
-> ZTPP поддерживает **Zero Tolerance** (US/EU Rev A и немецкое издание) и **Zero Tolerance Underground** 1.5.
-> Поддержка прототипов Beyond Zero Tolerance [планируется](#планируется).
+## Быстрый старт
 
-> Разработка сознательно ведётся **очень неспешно** — это хобби-проект.
+1. ROM в комплект не входит. Лаунчер ищет файлы `.gen`, `.bin` и `.md` рядом с исполняемым
+   файлом. Формат `.smd` с чередованием блоков не поддерживается.
+2. Запустите `ztpp` без аргументов. Выберите ROM в списке, нажмите **Обзор** или перетащите
+   файл в окно лаунчера. Выберите язык интерфейса и настройте звук.
+3. Нажмите **Играть**. Во время игры клавиша **Esc** открывает меню. В **Настройках**
+   переключайте страницы клавишами **Tab** и **Shift+Tab**, меняйте значения стрелками
+   и подтверждайте выбор клавишей **Enter**.
 
-> Основная разработка и игровые проверки идут на macOS. На Linux и Windows
-> ещё нужна проверка игрового процесса на реальных устройствах.
+Для запуска без лаунчера передайте путь к ROM первым аргументом.
 
-## Демоверсия 0.8
+```bash
+./ztpp "путь/к/игре.gen"
+```
 
-Демоверсия поддерживает оригинальные **Zero Tolerance (ZT)** и **Zero Tolerance Underground (ZTU)**.
-Обе игры можно пройти от начала до конца.
+## ROM и сохранения
 
-**Пароли пока реализованы не полностью.** Для сохранения прогресса используйте внутриигровые
-сохранения; совместимость файлов сохранений между будущими версиями пока не гарантируется.
+Обе кампании можно пройти от начала до конца. Лаунчер определяет версию игры по содержимому файла.
 
-**ROM’ы в архив не входят.** Положите легально полученные оригинальные ROM-файлы рядом с `ztpp`,
-затем выберите игру в лаунчере. Ещё можно нажать **Browse** или перетащить файл в окно.
+| Игра | Папка профиля |
+| --- | --- |
+| Zero Tolerance (USA, Europe) Rev A | `profiles/zt/` |
+| Zero Tolerance (немецкая версия), ревизии `-00` и `-02` | `profiles/zt_german/` |
+| Zero Tolerance Underground 1.5 | `profiles/ztu/` |
+| Поддерживаемые русские переводы и хаки уровней ZT | `profiles/hacks/<SHA-256>/` |
+
+В профиле хранятся настройки игры, **пять нумерованных сохранений и одно быстрое**.
+Портативная сборка хранит профили и общие настройки в текущей рабочей папке.
+Если запускаете игру из терминала, каждый раз открывайте одну и ту же папку.
+На macOS версия в виде приложения `.app` использует `~/Library/Application Support/ztpp/`.
+
+Перед обновлением сохраните копию профиля. Совместимость сохранений между версиями
+не гарантируется. Пока идёт проверка системы паролей, для продолжения кампании
+лучше пользоваться внутриигровыми сохранениями.
 
 ### Язык интерфейса
 
@@ -342,35 +379,69 @@ Controls and the in-game console are documented in [`CONSOLE.md`](CONSOLE.md).
 
 ### Хаки уровней ZT
 
-Лаунчер сверяет SHA-256 оригинальных ROM ZT Rev A, немецкого издания и ZTU 1.5. Для изменённого ROM ZT Rev A
-он проверяет размер 2 МиБ и сигнатуры всех трёх карт ZMAP. Хаки ZTU и Beyond Zero Tolerance
-отключены. Совместимость формата не гарантирует, что все уровни можно пройти.
+Лаунчер сверяет оригинальные ROM и известные переводы по SHA-256. Для модификаций он
+проверяет заголовок Rev A, стандартную структуру ROM на 2 МиБ или расширенную структуру
+SeregaZ и все три таблицы уровней ZMAP. Успешная проверка не гарантирует проходимость кампании.
 
 1. Положите ROM рядом с `ztpp`, в `hacks/` или `hacks/zt/`. Можно также открыть файл через лаунчер.
-2. Выберите ROM, отметьте **Level Hack** (в SDL можно нажать H), нажмите **Play** и подтвердите
+2. Выберите ROM, отметьте **Хак уровней** (в SDL можно нажать H), нажмите **Играть** и подтвердите
    запуск на свой риск. При первом запуске из терминала согласие даёт флаг
    `./ztpp "путь/к/хаку.bin" --level-hack`.
 3. После старта игры повторное подтверждение для этого ROM не нужно. При переименовании или
    переносе файла сохранения остаются доступны. Изменение даже одного байта создаёт новый
    профиль и требует повторного подтверждения.
 
-Настройки и сохранения каждого хака лежат в `profiles/hacks/<SHA-256>/`. Оригинальные игры
-по-прежнему используют `profiles/zt/`, `profiles/zt_german/` и `profiles/ztu/`. Чтобы вернуть предупреждение, удалите
-только `level_hack.ok` из профиля хака. Вывод диагностических кадров не запоминает согласие.
+Чтобы снова увидеть предупреждение, удалите только `level_hack.ok` из профиля хака.
+При выводе диагностического кадра подтверждение не запоминается. Прототипы Beyond Zero Tolerance
+и хаки уровней ZTU пока не поддерживаются.
 
-Архивы macOS самодостаточны: SDL2 и SDL3 уже находятся внутри, поэтому конечному пользователю не
-нужны Homebrew и отдельная установка SDL. Запускайте `./ztpp` из Терминала. Intel-версия также
-проверялась на Apple Silicon через Rosetta 2.
+## Клавиатура и мышь
 
-Нашли баг, проблему с запуском или хотите предложить улучшение? Пожалуйста,
-[создайте issue](https://github.com/wowwillywodka/ztpp/issues/new). Укажите ОС и её версию,
-архитектуру компьютера, используемый ROM, шаги воспроизведения и, если возможно, приложите
-скриншот или лог.
+| Действие | По умолчанию |
+| --- | --- |
+| Вперёд / назад, шаг влево / вправо | W / S, A / D |
+| Поворот | Мышь или ← / → |
+| Огонь | Левая кнопка мыши или пробел |
+| Прыжок / приседание | J / C |
+| Предыдущий / следующий предмет | Z / X или колёсико мыши |
+| Карта / меню паузы | Tab / Esc |
+| Быстрое сохранение / загрузка | F5 / F9 |
+| Полный экран / проверка звука | F11 / F2 |
+| Ввод пароля | P на экране выбора бойца |
 
-## Своя музыка
+Назначения клавиш меняются в разделе **Настройки → Управление**. Команды консоли описаны в [CONSOLE.md](CONSOLE.md).
 
-Включи **PCM MUSIC** в лаунчере или в **Options → Audio**. По умолчанию эта настройка выключена
-для каждой игры. **Sound** и **Music** должны быть включены. Папки положи рядом с исполняемым
+## Изображение и игровой процесс
+
+- **Игра → Скорость игры** задаёт частоту игровой логики. Для новых профилей это **12 Гц**.
+  **Видео → Лимит кадров** задаёт частоту отрисовки от 5 до 60 FPS, по умолчанию 15.
+  Чтобы сделать движение плавнее и сохранить темп игры, оставьте 12 Гц и попробуйте 60 FPS.
+- **Видео → Mega Scaling** плавно меняет положение и размер врагов, декораций и предметов
+  между игровыми тиками. Пиксели остаются чёткими. По умолчанию режим выключен.
+- **Видео → Формат экрана** позволяет выбрать 4:3, квадратные пиксели, 16:10 или растяжение.
+  Размер окна подбирается автоматически. Отдельная настройка масштаба рендеринга убрана.
+- **Игра → Враги на HUD** по умолчанию показывает врагов на первом незачищенном этаже.
+  Режим **Текущий этаж** учитывает всех врагов на этаже игрока, включая ещё не обнаруженных.
+  Правила зачистки и выдачи паролей одинаковы в обоих режимах.
+- **Игра → Инвентарь** позволяет выбрать пять слотов, как в оригинале, или снять ограничение.
+
+## Звук
+
+Громкость, озвучку, музыку и режим YM2612 можно настроить в лаунчере или в разделе
+**Настройки → Звук**. Параметры сохраняются отдельно для каждого профиля.
+
+- **Original YM2612** включён по умолчанию. Эмулятор Z80 исполняет драйвер GEMS из совместимых
+  ROM Rev A. Для остальных драйверов используется одночиповый проигрыватель порта.
+- **Dual YM2612** использует два чипа и секвенсор порта. Доступно до 12 FM-каналов.
+  Каждый активный ЦАП занимает один FM-канал. В обоих режимах темп речи задаётся аудиосистемой.
+- В меню проверки звука (**F2**) клавиша **Enter** запускает трек или эффект, **Backspace**
+  останавливает звук, **D** переключает режим YM2612. При переключении FM-трек начинается
+  заново, звуковые эффекты сбрасываются.
+
+### Своя музыка
+
+Включите параметр **Музыка PCM** в лаунчере или в разделе **Настройки → Звук**. По умолчанию эта настройка выключена
+для каждой игры. **Звук** и **Музыка** должны быть включены. Папки положите рядом с исполняемым
 файлом или рядом с `ztpp.app` на macOS. Для локальной сборки подойдут, например,
 `build/zt/title.mp3` и `build/ztu/ep1.ogg`.
 
@@ -384,7 +455,7 @@ Controls and the in-game console are documented in [`CONSOLE.md`](CONSOLE.md).
 оригинальная музыка из ROM. В ZT на брифингах звучит `title`. В ZTU для брифингов, включая
 вступление в метро, используется `briefing`. PCM MUSIC работает в обоих режимах YM2612.
 
-Когда включён **PCM MUSIC**, ползунок **PCM music volume** задаёт громкость треков из файлов
+После включения этой функции ползунок **Громкость PCM** задаёт громкость треков из файлов
 от 0 до 100% общей громкости. У каждой игры свой уровень, по умолчанию 33%. Громкость музыки
 из ROM, речи и эффектов этот ползунок не меняет.
 
@@ -412,141 +483,99 @@ A для выбора и B для возврата. На экране выбор
 триггер либо отклоните стик. Повторите ввод для обмена занятыми назначениями.
 X или Delete очищает выбранное назначение. У быстрых сохранения и загрузки
 по умолчанию кнопок нет. Сброс восстанавливает текущую раскладку.
-В современном режиме скорость зависит от отклонения стиков, в классическом
-направления работают как кнопки. На странице теста можно проверить ввод
-и вибрацию, если устройство её поддерживает.
+
+В режиме **Современный** скорость зависит от отклонения стика. При полном отклонении
+персонаж разгоняется за два игровых тика, сохраняет скорость при переходе в стрейф
+и останавливается при отпускании стика. В режиме **Классика** направления работают
+как кнопки, сохраняются оригинальные разгон и инерция.
+Можно настроить мёртвые зоны, поменять стики местами, выбрать линейную или квадратичную
+чувствительность. На странице проверки доступны тесты ввода и вибрации.
 
 Изменения сразу сохраняются в общий для всех ROM файл `ztpp_gamepad.ini` в рабочей
 папке (для macOS .app в `~/Library/Application Support/ztpp`). При запуске из этой
 же папки загружается необязательный файл дополнительных раскладок SDL `gamecontrollerdb.txt`.
 
-## Цель
-Сделать максимально **точный порт оригинала** — референс-достоверность к игре на Mega Drive — плюс современные
-**quality-of-life** фичи, которые не меняют саму игру (переназначаемое управление, геймпад, сохранения, настройки
-разрешения / полноэкранного режима, …). Игра проходится от начала до конца — **демоверсия v0.8 уже доступна**.
+## Сборка из исходников
 
-## Что готово
-- **Настройки → Игра → Враги на HUD**. По умолчанию выбран «Оригинал», и счётчик показывает
-  врагов на первом незачищенном этаже. В режиме «Текущий этаж» он показывает всех врагов
-  на этаже игрока, включая ещё не обнаруженных. Правила зачистки, сообщений и выдачи паролей сохраняются.
-- **Настройки → Видео → Mega Scaling** включает субпиксельное движение и плавное
-  масштабирование врагов, декораций и предметов в ZT и ZTU. Каждый пиксель получает
-  один цвет из палитры, поэтому контуры остаются чёткими. По умолчанию режим выключен.
-  Если лимит кадров выше частоты игровых тиков, между ними видны промежуточные положения
-  движущихся объектов. Скорость игры сохраняется.
-- Максимально близкий к оригиналу рендер по реверсу оригинального алгоритма отрисовки
-  (reference-кокпит HUD, поколоночный CLUT-шейдинг, масштабирование спрайтов, фоны-панорамы)
-- Оригинальная физика игрока (ZT-инерция, целочисленный MD-путь движения, нокбэк/стан, стойки)
-- Все 10 типов врагов с побайтно выверенным ИИ: боевые циклы, телеграфы атак, анимация ходьбы
-  по пройденному пути, последовательности смерти, стелс/тьма, пак-алерты — без искусственных
-  i-frames, модель урона как в ROM
-- Боссы и полный флоу завершения эпизодов (брифинги, MISSION CODE, перенос снаряжения,
-  после победы — возврат на заставку)
-- Всё оружие и предметы: конус-автонаведение, дистанционные кривые урона, карусель-инвентарь
-  на 5 слотов, расход пассивок, жилет, лут с трупов
-- Лестницы, лифты, двери, разрушаемые и секретные стены, взрывы и цепные детонации
-- Фоновый снайпер на крышах (здание на панораме, рикошеты, убийство ракетой-трассером)
-- «Небесные стены»: окна станции и парапеты крыши глотают выстрелы, лазерный прицел
-  смотрит сквозь них
-- Выбор бойца (перки, карточки DECEASED), boot-интро (SEGA / Accolade / Technopop / титул),
-  заставки, пауза-карта (TAB)
-- Звук через эмулятор чипа **YM2612 / YM3438**: музыка GEMS (FM/PSG/DAC), PCM-озвучка,
-  событийные SFX
-- В лаунчере до нажатия **Play** можно настроить звук, музыку, громкость, озвучку и режим
-  YM2612. Игра сохраняет их при выходе отдельно для каждого билда. Закрытие лаунчера отменяет правки.
-- В **Options** стрелки ↑/↓ выбирают строку, ←/→ меняют значение, Enter подтверждает выбор.
-  Tab и Shift+Tab листают страницы. Мышью можно нажимать на стрелки, +/− и шкалу под значением.
-- **Options → Audio** по умолчанию использует **Original YM2612**. Для Rev A эмулятор Z80
-  исполняет GEMS из загруженного ROM. Для других драйверов остаётся одночиповый плеер порта.
-  **Dual YM2612** использует секвенсор порта, до 12 FM-голосов и два DAC. Каждый активный DAC
-  занимает один FM-голос. В Sound Test (F2) Enter запускает трек или эффект, D меняет режим,
-  Backspace останавливает звук. Смена режима начинает FM-трек заново и сбрасывает эффекты.
-  Озвучку можно включить или выключить. Аудиодвижок отсчитывает интервалы между словами по данным ROM независимо от частоты симуляции и кадров.
-- Сейвы (6 слотов + quick), переназначаемое управление (4 пресета), консоль в стиле GZDoom
-- Управление мышью с настраиваемой чувствительностью и механизм плавного поворота камеры
-  (интерполяция кадров при частоте симуляции по умолчанию 12 Гц)
-- Возможность сделать инвентарь безграничным (по умолчанию — оригинальная карусель на 5 слотов)
-- Лаунчер выбора ROM (нативный на macOS, SDL-фолбэк везде; Win32/GTK best-effort)
-- **Zero Tolerance Underground** — проходится от начала до конца
+Понадобятся компилятор с поддержкой C++17, CMake версии 3.16 или новее и SDL2.
 
-## Что не сделано
-- Система паролей (ROM-совместимые кодирование/декодирование и экран ввода есть, но остаются
-  открытые вопросы)
-- Полностью целочисленный (fixed-point) рендер-путь (математика пока float, сверена с MAME
-  в пределах 0.1%)
-- Местами ещё встречаются расхождения с оригиналом — поведение продолжает сверяться
-  с дизассемблированием и MAME, найденное исправляется
-- Мелкая полировка: краевые случаи синего фона лифта, точная рампа фонаря, мелкие расхождения HUD
+| Платформа | Установка SDL2 |
+| --- | --- |
+| macOS | `brew install sdl2` |
+| Debian / Ubuntu | `sudo apt install libsdl2-dev`. Для лаунчера GTK добавьте `libgtk-3-dev` и `pkg-config`. |
+| Windows | `vcpkg install sdl2` или `pacman -S mingw-w64-x86_64-SDL2` в MSYS2 MinGW64 |
 
-## Планируется
-- Полная поддержка **Beyond Zero Tolerance** (июньский и июльский прототипы);
-  доведение **Zero Tolerance Underground**
-- Режим «что, если бы игра вышла на Sega CD / 32X» — чисто визуальный what-if на более мощном железе;
-  геймплей и механики — как в оригинале, без изменений.
+Скачайте `ym3438.c` и `ym3438.h` из [Nuked-OPN2](https://github.com/nukeykt/Nuked-OPN2)
+в [src/opn2/](src/opn2/). Ядро Z80 и декодеры музыки уже включены в репозиторий.
+Выполните команды из корня репозитория.
 
-## Требования
-- Компилятор C++17 и **CMake ≥ 3.16**
-- **SDL2**:
-  - macOS: `brew install sdl2`
-  - Linux (Debian/Ubuntu): `sudo apt install libsdl2-dev`
-  - Windows: vcpkg (`vcpkg install sdl2`) или MSYS2 (`pacman -S mingw-w64-x86_64-SDL2`)
-- Ядро чипа **Nuked-OPN2** — **в репозиторий не входит**. Скачай `ym3438.c` и `ym3438.h` с
-  <https://github.com/nukeykt/Nuked-OPN2> в [`src/opn2/`](src/opn2/) (см. заметку там).
-- **Свой ROM.** В репозитории его **нет** — файл предоставляешь сам. Никаких игровых данных в
-  репозитории нет.
-
-## Сборка
-> Тест виртуального геймпада прошёл на macOS (Apple Silicon и Intel через Rosetta)
-> и Linux (Ubuntu 24.04, SDL-лаунчер). Сборку Windows x64 проверили кросс-компиляцией в MinGW.
-
-1. **Установи SDL2** — `brew install sdl2` (Linux/Windows — см. [Требования](#требования)).
-2. **Добавь ядро чипа Nuked-OPN2** (LGPL-2.1, в репозиторий *не* входит): скачай `ym3438.c` и `ym3438.h`
-   с <https://github.com/nukeykt/Nuked-OPN2> в [`src/opn2/`](src/opn2/).
-3. **Конфигурация и сборка:**
-   ```bash
-   cmake -B build
-   cmake --build build --parallel
-   ```
-   На macOS можно вместо этого просто запустить `./build.sh` — он делает оба шага.
-
-Проект собирается из **нескольких единиц трансляции** (`src/`, `src/rom/`, `src/render/`), а не одним
-unity-файлом, — поэтому инкрементальная пересборка быстрая, а `--parallel` ускоряет чистую сборку.
-Исходники подхватываются через `CONFIGURE_DEPENDS`, так что добавление/удаление `.cpp` подхватится при
-следующей сборке без ручного перезапуска `cmake`.
-
-Готовый бинарник — `build/ztpp` (см. [Запуск](#запуск) ниже).
-На Windows укажи тулчейн, напр. `cmake -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`.
-
-### Docker (опционально)
-`Dockerfile` собирает воспроизводимо (Linux-контейнер, сам качает Nuked-OPN2):
 ```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+cd build
+./ztpp
+```
+
+На macOS для сборки также подойдёт `./build.sh`. Если используете vcpkg, добавьте
+`-DCMAKE_TOOLCHAIN_FILE="<vcpkg>/scripts/buildsystems/vcpkg.cmake"` к команде конфигурации.
+В Visual Studio исполняемый файл обычно находится в `build/Release/ztpp.exe`.
+
+### Тесты
+
+Запустите команды из корня репозитория. Подставьте пути к своим ROM. От доступных файлов
+зависит набор проверок. Для тестирования хаков уровней и пользовательской музыки нужен Python 3.
+
+```bash
+cmake -S . -B build-tests -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release \
+  -DZTPP_TEST_ROM="/roms/zt.gen" -DZTPP_TEST_ZTU_ROM="/roms/ztu.bin" \
+  -DZTPP_TEST_GERMAN_ROM="/roms/ZEROTOL.BIN" -DZTPP_TRANSLATION_DIR="/roms/zt_rus_roms"
+cmake --build build-tests --config Release --parallel
+cd build-tests
+ctest -C Release --output-on-failure
+```
+
+### Отрисовка без окна
+
+Для вывода одного кадра выполните `./ztpp "путь/к/игре.gen" --dump frame.ppm` из папки с программой.
+При сборке через [Dockerfile](Dockerfile) ядро Nuked-OPN2 загружается автоматически.
+Команды Docker выполняйте из корня репозитория.
+
+```bash
+mkdir -p out
 docker build -t ztpp .
 docker run --rm -v "$PWD/roms:/roms" -v "$PWD/out:/out" ztpp "/roms/your.gen" --dump /out/frame.ppm
 ```
-(Интерактивное окно требует проброса X11/Wayland под конкретную ОС; безоконный `--dump` работает сразу.)
 
-## Запуск
-```bash
-./build/ztpp "путь/к/Zero Tolerance (ROM).gen"
-```
-Безоконный рендер одного кадра: `./build/ztpp <rom> --dump out.ppm`.
-Управление и встроенная консоль — в [`CONSOLE.md`](CONSOLE.md).
+## Сообщить об ошибке
+
+[Создайте issue](https://github.com/wowwillywodka/ztpp/issues/new). Укажите версию порта,
+ОС, архитектуру процессора, издание ROM или его SHA-256 и шаги для воспроизведения ошибки.
+Если ошибка связана с графикой, укажите этаж, направление взгляда, включён ли Mega Scaling,
+и по возможности приложите скриншот. Сам ROM прикладывать не нужно.
+
+Основная разработка и игровые проверки идут на macOS. Особенно полезны отчёты с Windows
+и Linux. В графике и игровой логике ещё встречаются расхождения с оригиналом.
+Отдельные сценарии проверяем по дизассемблированному коду и в форке BlastEm.
 
 ## Лицензия
-- Код порта: **LGPL-2.1** — © **Willy Wodka**.
+
+- ZTPP © **Willy Wodka** · **LGPL-2.1**.
 - [superzazu/z80](src/z80/README.md) © Nicolas Allemand, [MIT](src/z80/LICENSE).
-- `src/opn2/ym3438.*` (Nuked-OPN2): **LGPL-2.1**, качается отдельно, © Alexey Khokholov.
+- [Декодеры пользовательской музыки и их лицензии](src/third_party/README.md).
+- `src/opn2/ym3438.*` (Nuked-OPN2), **LGPL-2.1**, загружается отдельно, © Alexey Khokholov.
 - *Zero Tolerance* и все её данные/ассеты © правообладателям и **не** входят в этот репозиторий.
 
 ## Связанные репозитории
-- **ztextractor** — инструмент инспекции/извлечения данных из ROM: <https://github.com/wowwillywodka/ztextractor>
+
+- **ztextractor** — инструмент для анализа и извлечения данных из ROM · <https://github.com/wowwillywodka/ztextractor>
 
 ## Благодарности
-- **Smoke** — редактор **BZTEdit**; иконки клеток карты в порте взяты из него.
+
+- **Smoke** — редактор **BZTEdit** и иконки клеток карты.
 - **alex-west** — **zmap-tools** (формат уровней ZMAP и банки текстур ZT).
 - **Firewing** и **Lurler** — **ZTEdit** / его модифицированная версия (формат ZMAP).
 - **Dr MeFiSto** (<https://github.com/lab313ru>) — плагин для Ghidra под реверс игр Mega Drive.
-- **realmonster** — инструменты GEMS (<https://github.com/realmonster/GEMS>); понимание звука GEMS в порте сделано на их основе.
+- **realmonster** — [инструменты GEMS](https://github.com/realmonster/GEMS) для изучения звукового драйвера.
 - **ValleyBell** — GEMSPlay (формат банка PCM-сэмплов GEMS).
 - **Nuked-OPN2** от **nukeykt** — эмулятор YM2612 / YM3438 для воспроизведения звука.
 - **Claude (Anthropic)** — реверс-инжиниринг, анализ и бо́льшая часть реализации.
