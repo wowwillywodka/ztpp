@@ -16,21 +16,18 @@
 // (1e294 tst -58ea), не прерывает. Дефолт ROM: $FF0014 не инициализируется → Voice OFF (вкл. в Options).
 #pragma once
 #include "ui.hpp"        // drawText (Letters/g_uiFont)
-#include "tuning.hpp"    // voicePace (темп озвучки, меню/ini)
 #include "render/sound.hpp"  // snd::playSfx (голос-сэмплы DAC)
+#include "translation.hpp"
 #include <deque>
 #include <cstring>
 
 // Строки 36 символов = 4 ряда × 9 (как раскладка в ROM). Пустые места — пробелы.
 namespace ztmsg {
-// ── ОЗВУЧКА: пары хвоста (длительность в родных тиках ZT ~15fps, sound-id DAC-сэмпла). Терминатор {0,0}.
+// ── ОЗВУЧКА: пары хвоста (длительность в VBlank, sound-id DAC-сэмпла). Терминатор {0,0}.
 // Данные БАЙТ-В-БАЙТ из ROM (слова за 36-символьным текстом). Словарь: 0x53=ENTERING 0x56=FLOOR 0x3d=LEVEL
 // 0x34=COLLECTED 0x47..0x4a=one..four 0x4b=five 0x4e=six 0x4f=seven 0x5b=eight 0x5f=nine 0x4c=fifty
 // 0x91=sixty 0x92=one(hundred) 0x5a=HAND 0x59=GUN 0x57=GRENADE и т.д.
-struct VP { uint8_t dur, id; };
-// Озвучка (ROM: пункт Options «Voice:», бит1 $FF0014; дефолт ROM = OFF, порт = ON как QoL): вкл/выкл и темп
-// через ползунок voicePace() (tuning.hpp, меню стр.4 «Voice pace», 0 = выкл).
-inline bool voiceEnabled() { return voicePace() > 0.01; }
+using VP = snd::VoiceWord;
 // ⭐БИЛД сообщений (2026-07-24, ROM-дифф ZT↔ZTU): 0=ZT (дефолт), 1=ZTU — ставится в main по gd.build.
 // ZTU: таблица этажей @0x1F844 (ref level-load 0xBA88) = «ENTERING SUBWAY LEVEL 1..13» со своей озвучкой;
 // предметы @0x1F8C4 = байт-в-байт ZT; 4 системных хвоста с ДРУГИМИ голос-id — ZTU вставил 3 не-голосовых
@@ -214,19 +211,22 @@ inline const VP* voiceFor(const char* s) {
 }
 
 struct HudMessages {
-    struct Msg { char row[4][10]; const ztmsg::VP* voice = nullptr; };  // 4 ряда по ≤9 симв + реплика
+    const TranslationText* translation = nullptr;
+    struct Msg {
+        char row[4][10];
+        bool service = false;
+        const ztmsg::VP* voice = nullptr;
+        snd::VoiceScene scene = snd::VoiceScene::Direct;
+    };
     std::deque<Msg> queue;
     int  timer = 0;                      // кадров до смены текущего сообщения
-    int  showFrames = 70;               // длительность показа (ставится из main по frameLimit)
-    int  fps = 15;                       // игровой frameLimit (для масштаба родных тиков озвучки, ZT=15)
-    // Активная РЕПЛИКА (ROM буфер -$7774 + флаг -$58ea): идёт независимо от показа/смены сообщений.
-    const ztmsg::VP* vSeq = nullptr;    // последовательность пар; nullptr = тишина
-    int vIdx = 0, vTimer = 0;
+    int  showFrames = 20;                // только текст, в обновлениях сцены
 
     // Разобрать 36-символьную строку (4×9) в сообщение и поставить в очередь (лимит 16, как ZT 0x10).
     // ⭐Произвольный текст (сервисные сообщения порта: QUICKSAVE и т.п.): перенос по словам в ряды ≤9 симв.
     void pushRaw(const char* txt) {
         Msg m{}; std::memset(m.row, 0, sizeof m.row);
+        m.service = true;
         int r = 0, c = 0;
         for (const char* p = txt; *p && r < 4; ) {
             const char* w = p; int wl = 0; while (w[wl] && w[wl] != ' ') ++wl;
@@ -239,11 +239,19 @@ struct HudMessages {
         if (queue.size() < 16) queue.push_back(m);
         if (queue.size() == 1) timer = showFrames;
     }
-    void push(const char* s36) {
+    void push(const char* s36, snd::VoiceScene scene) {
         if (!s36 || queue.size() >= 16) return;
-        size_t len = std::strlen(s36);
         Msg m{};
-        m.voice = ztmsg::voiceFor(s36);              // реплика по указателю текста (может быть nullptr)
+        m.scene = scene;
+        if (translation) {
+            const auto it = translation->messages.find(s36);
+            if (it == translation->messages.end()) return;
+            s36 = it->second.text.c_str();
+            if (it->second.voice[0].id) m.voice = it->second.voice.data();
+        } else {
+            m.voice = ztmsg::voiceFor(s36);
+        }
+        const size_t len = std::strlen(s36);
         for (int r = 0; r < 4; ++r) {
             for (int c = 0; c < 9; ++c) {
                 size_t i = (size_t)r * 9 + c;
@@ -254,14 +262,25 @@ struct HudMessages {
         }
         queue.push_back(m);
     }
+    void push(const char* text) {
+        using snd::VoiceScene;
+        if (!ztReleaseEffects()) return push(text, VoiceScene::Direct);
+        if (ztmsg::msgBuild() == 1) return push(text, VoiceScene::Subway);
+        if (text == ztmsg::FLOOR_NOT_SEC) return push(text, VoiceScene::LiftStart);
+        push(text, VoiceScene::Gameplay);
+    }
+    void pushFloor(int ep, int from, int to) {
+        using snd::VoiceScene;
+        const char* text = ztmsg::enteringFloor(ep, to);
+        if (!text) text = to > from ? ztmsg::FLOOR_DOWN : ztmsg::FLOOR_UP;
+        if (!ztReleaseEffects()) return push(text, VoiceScene::Direct);
+        if (ztmsg::msgBuild() != 1) return push(text, VoiceScene::Transit);
+        if (from == 0 && to == 1) return push(text, VoiceScene::SubwayFirstDescent);
+        if (from == 1 && to == 0) return push(text, VoiceScene::SubwayFirstAscent);
+        push(text, VoiceScene::Subway);
+    }
     void pushItem(int id) { push(ztmsg::itemCollected(id)); }
-    void clear() { queue.clear(); timer = 0; vSeq = nullptr; vIdx = 0; vTimer = 0; snd::voiceBusy() = false; }
-
-    // ⭐Длительности реплик — в 1/60 с: таймер -$7734 декрементирует VBLANK-обработчик @0xAA2
-    // (`subq #1,$ff08cc` каждую развёртку, 60 Гц), а НЕ игровой цикл. (Дисплей-таймер -$76f0 — наоборот,
-    // игровые тики: его убавляет скроллер 1e12e в главном лупе.) Было ×fps/15 → паузы вчетверо длиннее.
-    // voicePace() — пользовательский темп (меню «Voice pace»): 1.0 = ROM, меньше = плотнее, 0 = выкл.
-    int vScale(int dur60) const { int f = (int)(dur60 * fps * voicePace() / 60.0 + 0.5); return f < 1 ? 1 : f; }
+    void clear() { queue.clear(); timer = 0; snd::stopVoice(); }
 
     // Тик раз в кадр: дотикать текущее, при истечении снять и показать следующее (FIFO).
     // ⭐ROM-точно (скроллер sub_01e0fa @1e12e): ДИСПЛЕЙ-таймер убывает на (1 + число ЖДУЩИХ в очереди) —
@@ -269,20 +288,8 @@ struct HudMessages {
     // -0x76f0=0x14 (20 родных кадров ZT ≈ showFrames). Хвост-таймеры сообщения — НЕ для дисплея, а для
     // ОЗВУЧКИ (см. шапку): пары (длительность, сэмпл), гейт «Voice:» = бит1 $FF0014 (меню Options; я сперва
     // счёл его мёртвым — грепал байт -7feb=$FF0015, а пишется он СЛОВОМ через $FF0014, юзер поправил).
-    void update() {
-        // ⭐ОБРЫВ РЕПЛИКИ ФОРС-ЗВУКОМ (ROM: оружейные сайты чистят -$58EA; менеджер 1e2cc по tst
-        // прекращает цепь): snd::playSfxForce сбросил voiceBusy → бросаем последовательность.
-        if (vSeq && !snd::voiceBusy()) { vSeq = nullptr; vIdx = 0; vTimer = 0; }
-        // РЕПЛИКА (менеджер ROM 1e2cc): тикает независимо от показа; по истечении пары — следующий сэмпл.
-        if (vSeq) {
-            if (--vTimer <= 0) {
-                ++vIdx;
-                const ztmsg::VP& p = vSeq[vIdx];
-                if (p.dur == 0 && p.id == 0) { vSeq = nullptr; vIdx = 0; snd::voiceBusy() = false; }   // конец (ROM 1e2a6: clr -58EA)
-                else { snd::playSfx(p.id); vTimer = vScale(p.dur); }   // слово гейтится -$58E8 (тип3): после выстрела может выпасть — как ROM
-            }
-        }
-        bool wasShowing = (timer > 0);
+    void update(bool displayTick = true) {
+        if (!displayTick) return;
         if (timer > 0) {
             int waiting = (int)queue.size() > 1 ? (int)queue.size() - 1 : 0;   // ждущие за текущим
             timer -= (1 + waiting);
@@ -290,14 +297,9 @@ struct HudMessages {
         }
         if (timer == 0 && !queue.empty()) {
             timer = showFrames;                                                // ПОКАЗ нового сообщения
-            (void)wasShowing;
             // ОЗВУЧКА при показе (ROM 1e288): гейт «Voice: On»; если предыдущая реплика ЕЩЁ ЗВУЧИТ —
             // голос этого сообщения ПРОПУСКАЕТСЯ (1e294 tst -58ea), не прерывает и не ставится в очередь.
-            const ztmsg::VP* v = queue.front().voice;
-            if (ztmsg::voiceEnabled() && !vSeq && v && !(v[0].dur == 0 && v[0].id == 0)) {
-                vSeq = v; vIdx = 0; snd::voiceBusy() = true;                   // ⭐ROM 1e2b6: -$58EA=1 (глушит вежливые PCM)
-                snd::playSfx(v[0].id); vTimer = vScale(v[0].dur);              // 1-й сэмпл сразу (1e2bc→d796; гейтится -$58E8)
-            }
+            snd::startVoice(queue.front().voice, queue.front().scene);
         }
     }
 
@@ -308,8 +310,13 @@ struct HudMessages {
     void draw(FB& fb, int x, int y, int sc, uint32_t color = 0xFFFCFC24u, const ZtFont* font = nullptr) const {
         if (queue.empty() || timer <= 0) return;
         const Msg& m = queue.front();
-        for (int r = 0; r < 4; ++r)
-            if (m.row[r][0]) { int cx = x;
-                for (const char* s = m.row[r]; *s; ++s) { drawCharFont(fb, cx, y + r * 8 * sc, *s, color, sc, font); cx += 8 * sc; } }
+        if (m.service && translation) font = nullptr;
+        for (int r = 0; r < 4; ++r) {
+            int cx = x, cy = y + r * 8 * sc;
+            for (const char* s = m.row[r]; *s; ++s, cx += 8 * sc) {
+                if (translation && !m.service && translation->drawHudChar(fb, cx, cy, sc, *s)) continue;
+                drawCharFont(fb, cx, cy, *s, color, sc, font);
+            }
+        }
     }
 };

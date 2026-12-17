@@ -5,8 +5,7 @@
 //   screenX(0..127) = 0x40 + 0x40 * lateral/forward         (центр 64, FOV ~90°)
 //   scale = 0x10000/(forward>>6) = 64/forward = ЦЕЛОЕ D0 (высота колонны)
 //   scale (высота) интерполируется линейно по экрану (= перспективно-корректно для глубины);
-//   texU — перспективно-корректный (u/z, 1/z, деление): иначе аффинный texU «плывёт» на близких
-//   наклонных стенах при вращении (ZT технически аффинный, но это заметнее — выбрали гладкость).
+//   В ZT интерполяция texU и глубины по грани выполняется в transit::draw (CCB6).
 // СКЕЙЛЕР БИТ-В-БИТ как компилированные рутины ZT (0x4766..0x700c): колонна = ровно D0 пикс,
 // тексель строки i = floor((i+0.5)*64/D0) (центр-сэмплинг 64-стр. источника = 2 тайла). Доказано
 // сравнением с офсетами рутин (H=8/16/24/32/36 совпали). Банд по D0 (bandForHeight) — точная таблица.
@@ -17,6 +16,7 @@
 #include "level.hpp"
 #include "cells.hpp"
 #include "raycaster.hpp"   // Camera, MetaCache, shade, rcMaxVis, cellIsDoor, DOOR_METATEX
+#include "transit_view.hpp"
 #include "sniper_overlay.hpp"   // фоновый снайпер эп2 (оверлей за стенами + рикошеты)
 #include <cmath>
 #include <cstdint>
@@ -53,6 +53,16 @@ inline int fxD0FromPerp(double perp) {            // D0 = divs.w(0x10000, forwar
     if (f6 <= 0) return 0x7FFF;                   // в упор (forward<64 суб-ед) → кламп как bvs-пропуск
     int32_t q = 0x10000 / f6;                     // divs.w: усечение к нулю
     return q > 0x7FFF ? 0x7FFF : (int)q;
+}
+
+// BZT June 16990 ограничивает scale каждого актора до 0x12c ЕЩЁ ДО передачи
+// его рисовальщику (в том числе эффекта попадания).  E8A0 затем сравнивает
+// именно это значение с глубиной стены в каждой из 128 колонок.  Без клампа
+// порт считал очень близкий спрайт бесконечно крупным для z-теста, хотя ROM
+// уже использует 300: враг/искры у ближайшей стены не обрезались как должны.
+inline int fxSpriteD0FromPerp(double perp) {
+    int d0 = fxD0FromPerp(perp);
+    return d0 > 0x12C ? 0x12C : d0;
 }
 inline int fxTexel(double t) {                    // доля грани 0..1 → тексель 0..127: суб-поз 8.8, тексель=sub>>1
     return (((int)(t * 256.0)) & 255) >> 1;       // (128 текселей на 256 суб-единиц клетки)
@@ -163,7 +173,7 @@ inline void faDrawSeg(uint32_t* nat, int NW, int NH, double* zc,
     if (fx) {
         // cos/sin — РЕАЛЬНЫЙ LUT ROM 0x8124 (не round(cos·256): отличается на ±1). Индекс = квант.угол+128 (МД a0=−Y).
         int32_t cs, sn;
-        if (zAngLUTok()) { int idx = ((int)std::lround(camDirToAng512(cam)) + 128) & 511; cs = zAngLUT()[idx*2]; sn = zAngLUT()[idx*2+1]; }
+        if (zAngLUTok() && cam.yawFraction == 0) { int idx = ((int)std::lround(camDirToAng512(cam)) + 128) & 511; cs = zAngLUT()[idx*2]; sn = zAngLUT()[idx*2+1]; }
         else { cs = (int32_t)std::lround(cam.dirX*256.0); sn = (int32_t)std::lround(cam.dirY*256.0); }
         int32_t cX = (int32_t)std::lround(cam.px*256.0), cY = (int32_t)std::lround(cam.py*256.0);  // камера 8.8
         int32_t X0 = (int32_t)std::lround(x0*256.0), Y0 = (int32_t)std::lround(y0*256.0);          // углы грани 8.8
@@ -344,11 +354,17 @@ inline void faDrawSeg(uint32_t* nat, int NW, int NH, double* zc,
     }
 }
 
+// $12632 tests a packed pixel pair at the centre, before Plane A fills transparent pixels.
+struct SightMask {
+    int row;
+    unsigned background = 0;
+};
+
 // Полный кадр faithful. put(x,y,argb) в framebuffer W x H; zbuf[x]=глубина (для спрайтов).
 template <typename PutFn>
 void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& wallPal,
                     MetaCache& meta, const Camera& camIn, std::vector<double>& zbuf, int envMode,
-                    int natW = FA_NW, int natH = -1) {
+                    int natW = FA_NW, int natH = -1, SightMask* sight = nullptr) {
     // ⭐НОЧНИК (ROM 11286): градиент пола/потолка = ИСТОЧНИК BRIGHT 0x14EE66 (тьма этажа отменяется — «видно
     // в темноте»), env3 (no-ceiling) сохраняет панораму. Палитра уже зелёная (scenePal 0x2072, ROM 29ee).
     if (nvActive() && envMode != 3) envMode = 0;
@@ -358,14 +374,7 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
     // портировать вместе. Пока только тест-override (--stairpitch N); обычный рендер pitch=0 (рабочее состояние).
     Camera cam = camIn;
     // ROM b9a6: глаз рендера = позиция игрока − (dir)/8 (1/8 клетки назад, «за плечом») — безусловно в игре
-    if (faCamBack()) {
-        if (zAngLUTok() && cam.angI >= 0) {                     // ЦЕЛОЧИСЛ. как МД (b9a6): camX −= cos>>3, camY −= sin>>3 (8.8, asr=floor)
-            int cs = zAngLUT()[cam.angI * 2], sn = zAngLUT()[cam.angI * 2 + 1];
-            int ex = (int)std::lround(cam.px * 256.0) - (cs >> 3);
-            int ey = (int)std::lround(cam.py * 256.0) - (sn >> 3);
-            cam.px = ex / 256.0; cam.py = ey / 256.0;
-        } else { cam.px -= cam.dirX * 0.125; cam.py -= cam.dirY * 0.125; }
-    }
+    if (faCamBack()) rcOffsetEye(cam);
     // ЛЕСТНИЦА-ПИТЧ: при faElevZT cam.pitch УЖЕ = −cabin (rcUpdateTransitZT, ROM-автомат) — не двоить.
     // Legacy: старый stairPitchAdjust (реконструкция).
     if (!faElevZT())
@@ -375,13 +384,13 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
     const int NH = (natH > 0) ? natH : (int)((long)NW * H / W);   // высота: реф 80, иначе по пропорции окна
     faFocalH() = NW / 2.0;                                        // FOV 90° по ширине нат-буфера (реф 128, фуллскр 64)
     faFocalV() = 64.0;                                            // верт. фокус = 64 (ZT: D0=64/forward; под bandForHeight)
-    const bool doShade = (envMode != 0);
+    const bool doShade = envMode != 0 && !(ztReleaseEffects() && nvActive());
     const bool openTop = (envMode == 3);
     const int horizon = NH / 2;
     static ShadeRamps ramps;            // CLUT-рампы затенения ZT (кэш по env)
-    ramps.build(meta.shadeRampData, envMode);
+    ramps.build(meta.shadeRampData, envMode, meta.assetRevision);
     static FloorCeil fc;                // слой пол/потолок ZT (ROM-шаблон по env)
-    fc.build(meta.fcTemplateData, wallPal, envMode);
+    fc.build(meta.fcTemplateData, wallPal, envMode, meta.assetRevision);
     // ⭐ФОНАРЬ НЕ ТРОГАЕТ ПОЛ/ПОТОЛОК [VERIFIED 2026-07-28, сеттер 1d46/1d5e]: при активном фонаре ROM
     // делает ОБЫЧНЫЙ env-набор (`bsr 1d66` — тёмный fc-шаблон -$7152 остаётся!) и лишь ставит -$714c=16.
     // Конус — только на СТЕНАХ (подмена таблицы скейлеров cf36/d138). Прежний fcLit-конус (пол/потолок из
@@ -403,6 +412,7 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
     // пол-потолок кабины) — НЕ заливаем всё синим тут (иначе пропадает градиент «пространства» этажа).
     const bool transit = (cam.elevState != 0);
     const Panorama* bg = activeBg();
+    const PanoramaView panorama(cam);
     const bool hasBg = (bg && bg->valid());      // панорама доступна и в поездке (вид на выход env3)
     bgSkyTransp() = true;                          // тексель-0 стен ВСЕГДА прозрачен → Plane A (фон)
     // СЛОИСТАЯ МОДЕЛЬ ZT (по инфо игрока): Plane A = ФОН (панорама, универсальный backdrop за ВСЕМ);
@@ -540,7 +550,8 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
         }
     }
 
-    // ── ДОСТОВЕРНЫЙ ПЕР-КОЛОНОЧНЫЙ SUPERCOVER-DDA (faRayDDA). Веер лучей как оригинал bc90: на КОЛОНКУ — луч,
+    // В ZT основной путь здесь — Geometry::traceWalls. Для остальных режимов оставлен
+    // поколоночный SUPERCOVER-DDA (faRayDDA). На КОЛОНКУ — луч,
     // шагает по клеткам (Amanatides-Woo) до 1-й непрозрачной грани. Реализовано (сверено с дизасмом render3d):
     //   • ШАГ1 осевые стены + текстура (texU как бокс-обход: N/E зеркалятся flipU) + тень + питч-сдвиг;
     //   • ШАГ2 supercover-углы (на угловом задевании пробуем ОБЕ боковые клетки — «боковые полосы за столбом»);
@@ -550,6 +561,11 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
     // Транзит-сегменты пол/потолок (shaftSeg/deferFC) рисуют отдельные проходы ниже (гейт reachedTransit) —
     // общие для бокс-обхода и DDA. ⭐ДЕФОЛТ ON (tuning.hpp faRayDDA; бокс-обход = легаси-фолбэк faRayDDA OFF).
     if (faRayDDA() && !faNoWalls()) {
+        const bool nativeTransit = ztReleaseEffects() && faElevZT() && faTransitZT() &&
+                                   faBlueD28E() && faSegGate() && faShaftProf() && !faStairFlip();
+        const bool nativeFlatWalls = nativeTransit && faStripTexel() && faWallDither() &&
+                                     faWallDitherD0() == 0x28 && !faWallBand0() && faWallHMul() == 1;
+        transit::Geometry transitGeometry;
         const double yc2 = NH / 2.0;
         const int maxSteps = drawDist * 2 + 2;
         const int cabinSign = (cam.cabin > 0.0) ? 1 : (cam.cabin < 0.0 ? -1 : 0);
@@ -562,7 +578,9 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
         };
         // РИСУЕТ ОДНУ КОЛОНКУ СТЕНЫ: тексель-полоса высоты D0=64/perp, топ со сдвигом pshift, опц. синий бэкдроп
         // над/под (профиль лестницы / шахта лифта §9.2). Тень/дизер/полоса — как faDrawSeg (bandForHeight, CLUT).
+        bool boundaryRay = false;
         auto emitCol = [&](int ix, double perp, const uint8_t* mt, int tmx, int pshift, bool blueBk, bool elevRide) {
+            if (boundaryRay) return;
             if (perp < FA_NEAR) perp = FA_NEAR;
             double iv = 1.0 / perp;
             // fxProj (этап 1): D0 целочисленно как МД ca4c. fxZQuant (этап 2): глубина колонны (z-тест и
@@ -634,17 +652,23 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
             int face; double tf;
             if (side == 0) { if (stX > 0) { face = 1; tf = frac; }     else { face = 2; tf = 1.0 - frac; } }   // W / E
             else           { if (stY > 0) { face = 0; tf = 1.0 - frac; } else { face = 3; tf = frac; } }        // N / S
-            int tmx = fxProj() ? fxTexel(tf) : ((int)(tf * 128.0) & 127);   // fx: тексель со снапом к суб-поз 8.8
+            // ГЕЙТ по клетке камеры (camInElevZT/camOnStair) даёт «блочность» (dead_ends Тупик 11). При
+            // faTransitNoCamGate профиль/шахта рисуются по ГЕОМЕТРИИ КЛЕТКИ (по дистанции, z-тест) — как ROM.
+            const bool romShaft  = (faTransitNoCamGate() ? faElevZT() : camInElevZT) && (ct == 0x30);
+            const bool stairCell = faElevZT() && (faTransitNoCamGate() || camOnStair) && isStairProfileCT(ct) && !faStairOff();
+            // A flat face and a stair profile share projected endpoints even
+            // when seen from opposite sides of the landing or its doorway.
+            if ((nativeTransit && (romShaft || stairCell)) || (nativeFlatWalls && ct == 1)) {
+                transitGeometry.discoverWall(cam, lvl, mX, mY, face, stX, stY, ct);
+                return;
+            }
+            int tmx = fxProj() ? fxTexel(tf) : ((int)(tf * 128.0) & 127);
             uint8_t cell = lvl.cellId(cam.floor, mX, mY);
             uint16_t m = lvl.texorder(cell, face); if (m == 0 && cellIsDoor(ct)) m = DOOR_METATEX;
             const uint8_t* mt = meta.get(m);
             double perp = tCross < FA_NEAR ? FA_NEAR : tCross;
             int D0 = fxProj() ? fxD0FromPerp(perp) : (int)(faFocalV() / perp);
             int pshift; bool blueBk = false, elevRide = false;
-            // ГЕЙТ по клетке камеры (camInElevZT/camOnStair) даёт «блочность» (dead_ends Тупик 11). При
-            // faTransitNoCamGate профиль/шахта рисуются по ГЕОМЕТРИИ КЛЕТКИ (по дистанции, z-тест) — как ROM.
-            const bool romShaft  = (faTransitNoCamGate() ? faElevZT() : camInElevZT) && (ct == 0x30);
-            const bool stairCell = faElevZT() && (faTransitNoCamGate() || camOnStair) && isStairProfileCT(ct) && !faStairOff();
             if (romShaft) {
                 // ⭐ROM 9862: профиль ВСЕХ 4 граней шахты = cabin|1 → pshift=(D0·pitch + D0·(cabin|1))/64.
                 // Поездка (pitch=−cabin) → шахта неподвижна (остаток D0/64 = ROM, бит0-маркер); прыжок/присед
@@ -715,12 +739,24 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
             uint8_t ct = lvl.cellType(cam.floor, mX, mY);
             double h = doorOpen(cam.floor, mX, mY) * 0.5;                 // 0=закрыта .. 0.5=открыта
             if (h >= 0.499) return false;                                 // полностью открыта — проём
+            // AD8C/AF5E discover the entire panel on entering its cell, even
+            // when this ray misses the panel itself. Then trace the far jamb.
+            if (nativeTransit && (ct == 6 || ct == 7) && !faStairOff() &&
+                transit::bordersStairs(lvl, cam.floor, mX, mY)) {
+                transitGeometry.discoverDoor(cam, mX, mY, ct == 6, h > 0);
+                return false;
+            }
             double t, cf;                                                 // t=перпенд.дист, cf=доля вдоль панели (0..1)
             if (doorIsHoriz(ct)) { if (rdy < 1e-9 && rdy > -1e-9) return false;    // гориз. панель на y=mY+0.5 (обычн.0x06 / фейк 0x83)
                            t = (mY + 0.5 - cam.py) / rdy; if (t <= 0) return false; cf = cam.px + t * rdx - mX; }
             else         { if (rdx < 1e-9 && rdx > -1e-9) return false;    // верт. панель на x=mX+0.5 (0x07 / фейк 0x84)
                            t = (mX + 0.5 - cam.px) / rdx; if (t <= 0) return false; cf = cam.py + t * rdy - mY; }
             if (cf < 0.0 || cf > 1.0) return false;
+            if (nativeTransit && h == 0 && (ct == 6 || ct == 7)) {
+                int face = doorIsHoriz(ct) ? (rdy > 0 ? 0 : 3) : (rdx > 0 ? 1 : 2);
+                transitGeometry.wall(mX,mY,face,0,0,false);
+                return true;
+            }
             double texU;                                                  // створки показывают уехавшую часть текстуры
             if      (cf < 0.5 - h) texU = (h * 128.0) + (64.0 - h * 128.0) * (cf / (0.5 - h));            // левая/верхняя
             else if (cf > 0.5 + h) texU = 64.0 + ((128.0 - h * 128.0) - 64.0) * ((cf - (0.5 + h)) / (0.5 - h)); // правая/нижняя
@@ -754,6 +790,13 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
                 // (чинит «полосы с противоположной стороны» и «синий виден до прохода через дверь»).
                 int edge = -1, st = segEdgeType(ct, edge);
                 if (st && (rcElevCell(ct) || (faStairSteps() && !faStairOff()))) {
+                    if (nativeTransit) {
+                        static constexpr int faces[] = {0,3,1,2};
+                        const bool facesEye = (edge == 0 && mY > camCY) || (edge == 1 && mY < camCY) ||
+                                              (edge == 2 && mX > camCX) || (edge == 3 && mX < camCX);
+                        if (facesEye) transitGeometry.edge(mX,mY,faces[edge],st);
+                        return false;
+                    }
                     int entry = (side == 0) ? (rdx > 0 ? 2 : 3) : (rdy > 0 ? 0 : 1);   // ребро входа: W/E/N/S
                     if (!faSegGate() || entry == edge) { segTd[segN] = tCross; segTy[segN] = st; ++segN; }
                 }
@@ -766,22 +809,33 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
         // NW=128 колонн, таблица 0..0x80=129 лучей-ГРАНИЦ → колонка ix берёт левую границу fan[ix] (ROM красит
         // спан [screenX..): луч границы i попадает в screenX=i по построению веера — обратная пара к ca4c).
         const bool fanOn = fxFan() && zAngLUTok() && zFanLUTok() && NW == 128;
+        // Rev A projects entire faces, including both moving leaves of a door.
+        // Use the same grid walk on flat floors and on stair landings.
+        const bool nativeSpans = nativeFlatWalls && !faStairOff() && faStairSteps() &&
+                                 faTransitNoCamGate() && zFanLUTok();
+        if (nativeSpans) transitGeometry.traceWalls(cam, lvl, drawDist, envMode);
         int fanCamAng = 0; double fanCcs = 0, fanCsn = 0;
         if (fanOn) { fanCamAng = ((int)std::lround(camDirToAng512(cam)) + 128) & 511;
                      fanCcs = zAngLUT()[fanCamAng * 2]; fanCsn = zAngLUT()[fanCamAng * 2 + 1]; }
-        for (int ix = 0; ix < NW; ++ix) {
+        // Include both frustum edges for span discovery. A face can project
+        // onto a single edge column without touching that column's center ray.
+        for (int ray = nativeTransit ? -1 : 0; !nativeSpans && ray < NW + int(nativeTransit); ++ray) {
+            boundaryRay = ray < 0 || ray >= NW;
+            const int ix = std::clamp(ray,0,NW-1);
             segN = 0;                                                   // сброс очереди транзит-сегментов на колонку
             double rdx, rdy;
             if (fanOn) {
                 // центр колонки = среднее соседних лучей-границ (fan[ix]..fan[ix+1]), окр. вверх: граница
                 // fan[ix] давала систематический полуколоночный сдвиг против сверенного float-центра.
-                int ra = (fanCamAng + ((zFanLUT()[ix] + zFanLUT()[ix + 1] + 1) >> 1)) & 511;
+                int angleOffset = boundaryRay ? zFanLUT()[ray < 0 ? 0 : 128]
+                                              : (zFanLUT()[ix] + zFanLUT()[ix+1] + 1) >> 1;
+                int ra = (fanCamAng + angleOffset) & 511;
                 double cs = zAngLUT()[ra * 2], sn = zAngLUT()[ra * 2 + 1];
                 double fdot = (cs * fanCcs + sn * fanCsn) / 65536.0;     // cos углового оффсета (≥ ~0.7 при ±45°)
                 if (fdot < 0.05) fdot = 0.05;
                 rdx = cs / 256.0 / fdot; rdy = sn / 256.0 / fdot;        // forward-компонента = 1 → tCross=perp
             } else {
-                double pcol = (ix + 0.5 - NW * 0.5) / (NW * 0.5);        // lateral/forward колонки (FOV порта)
+                double pcol = boundaryRay ? (ray < 0 ? -1.0 : 1.0) : (ix + 0.5 - NW * 0.5) / (NW * 0.5);        // lateral/forward колонки (FOV порта)
                 rdx = cam.dirX - cam.dirY * pcol; rdy = cam.dirY + cam.dirX * pcol;   // forward-компонента = 1 → tCross=perp
             }
             int mapX = camCX, mapY = camCY;
@@ -802,6 +856,7 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
             {
                 uint8_t cc = (camCX >= 0 && camCY >= 0 && camCX < lvl.W && camCY < lvl.H)
                              ? lvl.cellType(cam.floor, camCX, camCY) : 0;
+                if (nativeTransit && cellRendersDoor(cc) && emitDoor(ix, mapX, mapY, rdx, rdy)) continue;
                 if (cc >= 2 && cc <= 5 && emitDiag(ix, camCX, camCY, 1, 0.0, rdx, rdy)) continue;
             }
             for (int s = 0; s < maxSteps; ++s) {
@@ -837,6 +892,8 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
                 for (int y = botStart; y < NH;            ++y) if (y >= 0) nat[(size_t)y * NW + ix] = src;
             }
         }
+        if (!transitGeometry.walls.empty() || !transitGeometry.edges.empty())
+            transit::draw(transitGeometry,cam,lvl,meta,wallPal,ramps,NW,NH,zc,nat,natLo);
     }
 
     // ── ДОСТИЖИМОСТЬ КЛЕТОК ЛУЧОМ (ROM bc90: транзит-клетка пакуется ⟺ DDA-луч ВОШЁЛ в неё ДО непрозрачной
@@ -953,12 +1010,27 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
         }
     }
 
+    // rcOffsetEye snaps the walking camera to 8.8 for wall discovery. Keep
+    // the same eye offset but restore the in-between part for sprites.
+    Camera spriteEye = cam;
+    if (faCamBack() && megaScaling() && ztReleaseEffects()) {
+        spriteEye.px += camIn.px - std::round(camIn.px * 256) / 256;
+        spriteEye.py += camIn.py - std::round(camIn.py * 256) / 256;
+    }
     // ДЕКОР/ВРАГИ-БИЛБОРДЫ: при faDecorFullRes (дефолт) — ПОСЛЕ блита в ПОЛНОМ разрешении (см. ниже, как VDP-
     // спрайты оригинала). При выкл. — СТАРЫЙ путь в nat=128 (удваивается блитом = half-res, для сравнения).
     if (!faDecorFullRes() && faDecor() && !faWallsOnly() && meta.obj && meta.obj->count > 0)
-        drawDecorBillboards(NW, NH, lvl, cam, *meta.obj, wallPal, ramps, doShade, drawDist,
+        drawDecorBillboards(NW, NH, lvl, spriteEye, *meta.obj, wallPal, ramps, doShade, drawDist,
             [&](int x, int y, uint32_t c) { nat[(size_t)y * NW + x] = c; },
-            [&](int x, double f) { return (1.0 / f) <= zc[x]; },
+            [&](int x, double f) {
+                if (x < 0 || x >= NW) return false;
+                // June E8A0: `cmp.w (a2),d6; blt skip` — стена скрывает
+                // только если её D0 СТРОГО больше; при равенстве рисуется
+                // спрайт. d6 уже ограничен в 16990 значением 0x12c.
+                if (fxZQuant())
+                    return (int)std::lround(faFocalV() * zc[x]) > fxSpriteD0FromPerp(f);
+                return (1.0 / f) < zc[x];
+            },
             [&](double f, double l) { return NW * 0.5 * (1.0 + l / f); },
             [&](double f) { return faFocalV() / f; });
 
@@ -985,9 +1057,12 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
     // позиционируется углом (hscroll) и этажом/кабиной (vscroll). Чёрный, если панорамы нет.
     // ⭐СНАЙПЕР-ОВЕРЛЕЙ (ROM 2404): здание/снайпер/трассер = VDP-спрайты pri=0 → НАД панорамой,
     // ПОД 3D-видом — сэмплим тут же, только там, где виден фон (sniper_overlay.hpp).
+    const int sightStep = std::max(1, W / 256);
     auto bgAt = [&](int x_, int sy) -> uint32_t {
+        if (sight && sy == sight->row && (x_ == W / 2 || x_ == W / 2 + sightStep))
+            sight->background |= x_ == W / 2 ? 1u : 2u;
         if (uint32_t sp = snip::sampleLow(x_, W, sy, H)) return sp;
-        return hasBg ? bgSample(*bg, cam.dirX, cam.dirY, cam.floor, cam.cabin, x_, W, sy, fbHorizon) : 0xFF000000u;
+        return hasBg ? panorama.sample(*bg, x_, W, sy, fbHorizon) : 0xFF000000u;
     };
     // ПОЛ/ПОТОЛОК-градиент (Plane B): точный дизер-паттерн ZT в ПОЛНОМ 256-широком ZT-виде.
     // ⭐ Дизер градиента — ЭКРАННЫЙ, разрешение 256 (128 байт-колонок × 2px hi/lo), как d202: на каждую из
@@ -995,13 +1070,20 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
     // (удваивается блитом до 256, hi/lo из nat/natLo). Градиент НЕ проходит через nat/natLo → семплим прямо
     // по 256-коорду: gx = 2·(нат.позиция) → байт-колонка = нат.колонка, два удвоенных px = hi/lo нибблы.
     // (РЕГРЕССИЯ до фикса: семплили по nx=0..127 → байт-кол=nx>>1=0..63 → период дизера ВДВОЕ грубее.)
+    // 16C2 prepares the gradient before BAE6 subtracts the transit offset.
+    const bool releaseGradient = ztReleaseEffects() && faTransitZT();
+    const int gradientPitch = releaseGradient
+        ? int(std::lround(cam.pitch + (camCt >= 6 ? cam.cabin : 0))) : int(cam.pitch);
     auto gradAt = [&](int x_, int sy) -> uint32_t {
         double nxf = cxN + (x_ - cxF) / (scX * hs);
         int gx = (int)(2.0 * nxf);                     if (gx < 0) gx = 0; if (gx > 255) gx = 255;  // 256-широкий ZT-коорд
         int ny = sy * NH / H;                          if (ny < 0) ny = 0; if (ny > NH - 1) ny = NH - 1;
         int r  = ny * 80 / NH;                         if (r > 79) r = 79;
         // ROM-точный путь: градиент НЕ статичен — пересэмплирован по питчу (D4A6, $FF6226).
-        if (faTransitZT()) r = fcRowD4A6(r, (int)cam.pitch);
+        if (faTransitZT()) {
+            if (releaseGradient && gradientPitch < 0) r = 79 - fcRowD4A6(79 - r, -gradientPitch);
+            else r = fcRowD4A6(r, gradientPitch);
+        }
         // (фонарь пол/потолок НЕ освещает — 1d5e: env-шаблон остаётся тёмным; конус только на стенах)
         return floorCeilColorExact(wallPal, fc, gx, r);
     };
@@ -1080,12 +1162,13 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
             if (sy < 0) sy = 0; else if (sy >= H) sy = H - 1;       // край вытягивается (без чёрных полос)
             uint32_t v = nat[(size_t)(sy * NH / H) * NW + nx];
             uint32_t c;
-            if ((v & 0xFF000000u) != 0) {                          // непрозрачная стена (Plane B)
+            if ((v & 0xFF000000u) != 0 || v == transit::windowPixel) {                          // непрозрачная стена (Plane B)
                 c = v;                                             // ЛЕВЫЙ пиксель байта = hi-шейд
                 if (x & 1) {                                       // ПРАВЫЙ пиксель байта = lo-шейд (within-byte дизер VDP)
                     uint32_t vlo = natLo[(size_t)(sy * NH / H) * NW + nx];
-                    if ((vlo & 0xFF000000u) != 0) c = vlo;         // (0 = не стена-тексель, оставляем hi)
+                    if ((vlo & 0xFF000000u) != 0 || vlo == transit::windowPixel) c = vlo;         // (0 = не стена-тексель, оставляем hi)
                 }
+                if (c == transit::windowPixel) c = bgAt(x, sy);
             }
             else if (faWallsOnly())              c = wallPal.c[faDbgBgIdx() & 0xF]; // отладка: пол/потолок/фон = сплошной
             else if (transit && mode == 2)       c = VOID_BLUE;    // кабина лифта → синий
@@ -1107,9 +1190,13 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
     // ПИТЧ спрайтов = scale·pitch/64 (per-item, ВНУТРИ drawDecorBillboards, как ROM 1bcaa/стены) — НЕ постоянный
     // viewShiftPx (был неверен: присед двигал далёких/близких одинаково). Спрайт едет с полом на своей дистанции.
     if (faDecorFullRes() && faDecor() && !faWallsOnly() && meta.obj && meta.obj->count > 0)
-        drawDecorBillboards(W, H, lvl, cam, *meta.obj, wallPal, ramps, doShade, drawDist,
-            [&](int x, int y, uint32_t c) { put(x, y, c); },
-            // z-тест: fxZQuant (этап 2) = ЦЕЛЫЕ СКЕЙЛЫ как ROM ef20/167b0 — стена режет колонку спрайта только
+        drawDecorBillboards(W, H, lvl, spriteEye, *meta.obj, wallPal, ramps, doShade, drawDist,
+            [&](int x, int y, uint32_t c) {
+                if (sight && y == sight->row && (x == W / 2 || x == W / 2 + sightStep))
+                    sight->background = 0;
+                put(x, y, c);
+            },
+            // z-тест: fxZQuant (этап 2) = ЦЕЛЫЕ СКЕЙЛЫ как BZT June 16990/E8A0 — стена режет колонку спрайта только
             // если её скейл СТРОГО крупнее (ближе); равные скейлы (один D0-бакет) → СПРАЙТ выигрывает. Это
             // ROM-замена float-BIAS 0.40: тот компенсировал непрерывную глубину (боковая стена «вровень» срезала
             // пол-спрайта). ⚠D0-бакет растёт с дистанцией (~f²/64: 0.25кл на f=4, ~1кл на f=8) — вдали спрайт
@@ -1117,12 +1204,14 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
             [&](int x, double f) {
                 if (x < 0 || x >= W) return false;
                 if (fxZQuant()) {                                     // стена СТРОГО ближе по целому скейлу → режет
-                    bool q = (int)std::lround(faFocalV() / zbuf[x]) > fxD0FromPerp(f);
+                    const int wallD0 = (int)std::lround(faFocalV() / zbuf[x]);
+                    const int sprD0 = fxSpriteD0FromPerp(f);
+                    bool q = wallD0 > sprD0;
                     static const bool dbg = std::getenv("ZTDBG_ZQ") != nullptr;   // диагностика A/B (как ZTDBG_COL)
                     if (dbg) { static bool once = false; if (!once) { once = true; std::fprintf(stderr, "zq-active\n"); } }
                     if (dbg && q != (zbuf[x] < f - 0.40))
                         std::fprintf(stderr, "zq-diff x=%d f=%.3f zbuf=%.3f wallD0=%d sprD0=%d quant=%d\n",
-                                     x, f, zbuf[x], (int)std::lround(faFocalV() / zbuf[x]), fxD0FromPerp(f), q ? 1 : 0);
+                                     x, f, zbuf[x], wallD0, sprD0, q ? 1 : 0);
                     return q;
                 }
                 const double BIAS = 0.40; return zbuf[x] < f - BIAS;  // ≈полу-ширина спрайта (кл)

@@ -22,16 +22,20 @@
 
 namespace {
 
-enum { LR_RUNNING = -1, LR_QUIT = 0, LR_PLAY = 1 };
+enum { LR_RUNNING = -1, LR_QUIT = 0, LR_PLAY = 1, LR_LANGUAGE = 2 };
 // Колонки GtkListStore: текст File/Build/Size/Status + цвет (грей для неподдерж.) + флаг применять-цвет.
 enum { COL_FILE, COL_BUILD, COL_SIZE, COL_STATUS, COL_FG, COL_FGSET, N_COLS };
 
 struct GtkCtx {
     std::vector<launcher::Entry>* entries = nullptr;
+    launcher::AudioProfiles* profiles = nullptr;
+    AudioSettings* audio = nullptr;
+    GtkWidget *controls, *hardware, *sound, *music, *pcm, *volume, *pcmVolume, *voice;
     GtkWidget*    window = nullptr;
     GtkWidget*    tree   = nullptr;
     GtkListStore* store  = nullptr;
     GtkWidget*    play    = nullptr;
+    GtkWidget*    levelHack = nullptr;
     GtkWidget*    detail1 = nullptr;
     GtkWidget*    detail2 = nullptr;
     int result = LR_RUNNING;
@@ -41,9 +45,9 @@ struct GtkCtx {
 void populate(GtkCtx* c) {
     gtk_list_store_clear(c->store);
     for (const launcher::Entry& e : *c->entries) {
-        char sizebuf[32]; std::snprintf(sizebuf, sizeof(sizebuf), "%.1f MB", (double)e.size / (1024.0 * 1024.0));
-        const char* fg = e.supported ? nullptr : "#888888";
-        switch (launcher::buildTextTone(e.build)) {
+        char sizebuf[32]; std::snprintf(sizebuf, sizeof(sizebuf), uiLang::tr("%.1f MB"), (double)e.size / (1024.0 * 1024.0));
+        const char* fg = e.supported() ? nullptr : "#888888";
+        switch (launcher::buildTextTone(e)) {
             case launcher::TextTone::Green:  fg = "#33B84D"; break;
             case launcher::TextTone::Yellow: fg = "#D9A91C"; break;
             case launcher::TextTone::Red:    fg = "#E64038"; break;
@@ -53,9 +57,9 @@ void populate(GtkCtx* c) {
         gtk_list_store_append(c->store, &it);
         gtk_list_store_set(c->store, &it,
             COL_FILE,   e.file.c_str(),
-            COL_BUILD,  launcher::buildLabel(e.build),
+            COL_BUILD,  launcher::buildLabel(e),
             COL_SIZE,   sizebuf,
-            COL_STATUS, launcher::buildStatus(e.build),
+            COL_STATUS, launcher::buildStatus(e),
             COL_FG,     fg,
             COL_FGSET,  fg ? TRUE : FALSE,
             -1);
@@ -84,35 +88,69 @@ void selectRow(GtkCtx* c, int i) {
     }
 }
 
+void audioChanged(GtkWidget* sender, gpointer data) {
+    auto* c = static_cast<GtkCtx*>(data);
+    if (!c->audio) return;
+    auto& a = *c->audio;
+    if (sender == c->hardware) a.dual = gtk_combo_box_get_active(GTK_COMBO_BOX(sender)) == 1;
+    if (sender == c->sound) a.sound = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(sender));
+    if (sender == c->pcm) a.pcm = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(sender));
+    if (sender == c->music) a.music = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(sender));
+    if (sender == c->volume) a.volume = gtk_range_get_value(GTK_RANGE(sender)) / 100;
+    if (sender == c->pcmVolume) a.pcmVolume = gtk_range_get_value(GTK_RANGE(sender)) / 100;
+    if (sender == c->voice) a.voice = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(sender));
+}
+
+void showAudio(GtkCtx* c, AudioSettings* values) {
+    c->audio = nullptr; // setting widget values emits change notifications
+    gtk_widget_set_sensitive(c->controls, values != nullptr);
+    const auto a = values ? *values : AudioSettings{};
+    gtk_combo_box_set_active(GTK_COMBO_BOX(c->hardware), a.dual ? 1 : 0);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(c->sound), a.sound);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(c->pcm), a.pcm);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(c->music), a.music);
+    gtk_range_set_value(GTK_RANGE(c->volume), a.volume*100);
+    gtk_range_set_value(GTK_RANGE(c->pcmVolume), a.pcmVolume*100);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(c->voice), a.voice);
+    c->audio = values;
+}
+
 void updateDetails(GtkCtx* c) {
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(c->levelHack), FALSE);
+    gtk_widget_set_sensitive(c->levelHack, FALSE);
     int i = selectedIndex(c);
     if (i < 0 || i >= (int)c->entries->size()) {
         gtk_label_set_text(GTK_LABEL(c->detail1), c->entries->empty()
-            ? "No Zero Tolerance ROMs found — use Browse… or drag & drop a .gen/.bin/.md file" : "");
+            ? uiLang::tr("No Zero Tolerance ROMs found — use Browse… or drag & drop a .gen/.bin/.md file") : "");
         gtk_label_set_text(GTK_LABEL(c->detail2), "");
+        showAudio(c, nullptr);
         gtk_widget_set_sensitive(c->play, FALSE);
         return;
     }
     const launcher::Entry& e = (*c->entries)[(size_t)i];
-    std::string d1 = "Title: " + e.title + "    Serial: " + e.serial;
-    std::string d2 = "Path: " + e.path;
+    std::string d1 = uiLang::tr("Title: ") + e.title + uiLang::tr("    Serial: ") + e.serial;
+    std::string d2 = uiLang::tr("Path: ") + e.path;
     gtk_label_set_text(GTK_LABEL(c->detail1), d1.c_str());
     gtk_label_set_text(GTK_LABEL(c->detail2), d2.c_str());
-    gtk_widget_set_sensitive(c->play, TRUE);
+    showAudio(c, e.supported() ? &c->profiles->get(e) : nullptr);
+    gtk_widget_set_sensitive(c->levelHack, e.needsConsent());
+    gtk_widget_set_sensitive(c->play, e.canPlay(false));
 }
 
 void doPlay(GtkCtx* c) {
     int i = selectedIndex(c);
     if (i < 0 || i >= (int)c->entries->size()) return;
     const launcher::Entry& e = (*c->entries)[(size_t)i];
-    if (!e.supported) {
-        GtkWidget* d = gtk_message_dialog_new(GTK_WINDOW(c->window), GTK_DIALOG_MODAL,
-            GTK_MESSAGE_WARNING, GTK_BUTTONS_OK, "This build is not supported yet");
-        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d),
-            "Only Zero Tolerance (release) and ZT Underground (partial support) can be launched right now.");
-        gtk_dialog_run(GTK_DIALOG(d));
-        gtk_widget_destroy(d);
-        return;
+    if (!e.canPlay(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(c->levelHack)))) return;
+    if (e.needsConsent()) {
+        auto* dialog = gtk_message_dialog_new(GTK_WINDOW(c->window), GTK_DIALOG_MODAL,
+            GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE, "%s", uiLang::tr("Launch this level hack?"));
+        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", launcher::riskWarning());
+        gtk_dialog_add_buttons(GTK_DIALOG(dialog), uiLang::tr("Cancel"), GTK_RESPONSE_CANCEL, uiLang::tr("Play"), GTK_RESPONSE_ACCEPT, nullptr);
+        gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+        const auto result = gtk_dialog_run(GTK_DIALOG(dialog));
+        gtk_widget_destroy(dialog);
+        if (result != GTK_RESPONSE_ACCEPT) return;
     }
     c->selectedPath = e.path;
     c->result = LR_PLAY;
@@ -123,9 +161,9 @@ void addRom(GtkCtx* c, const char* path) {
     launcher::Entry e;
     if (!path || !launcher::probeRom(path, e, /*keepUnknown=*/true)) {
         GtkWidget* d = gtk_message_dialog_new(GTK_WINDOW(c->window), GTK_DIALOG_MODAL,
-            GTK_MESSAGE_WARNING, GTK_BUTTONS_OK, "Not a Mega Drive ROM");
-        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d),
-            "The file does not look like a Sega Mega Drive / Genesis ROM.");
+            GTK_MESSAGE_WARNING, GTK_BUTTONS_OK, "%s", uiLang::tr("Not a Mega Drive ROM"));
+        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d), "%s",
+            uiLang::tr("The file does not look like a Sega Mega Drive / Genesis ROM."));
         gtk_dialog_run(GTK_DIALOG(d));
         gtk_widget_destroy(d);
         return;
@@ -146,8 +184,8 @@ gboolean onDelete(GtkWidget*, GdkEvent*, gpointer u) { GtkCtx* c = (GtkCtx*)u; c
 
 void onBrowse(GtkButton*, gpointer u) {
     GtkCtx* c = (GtkCtx*)u;
-    GtkWidget* dlg = gtk_file_chooser_dialog_new("Choose a Mega Drive ROM", GTK_WINDOW(c->window),
-        GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel", GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, nullptr);
+    GtkWidget* dlg = gtk_file_chooser_dialog_new(uiLang::tr("Choose a Mega Drive ROM"), GTK_WINDOW(c->window),
+        GTK_FILE_CHOOSER_ACTION_OPEN, uiLang::tr("_Cancel"), GTK_RESPONSE_CANCEL, uiLang::tr("_Open"), GTK_RESPONSE_ACCEPT, nullptr);
     GtkFileFilter* f = gtk_file_filter_new();
     gtk_file_filter_set_name(f, "Mega Drive ROM (*.gen, *.bin, *.md)");
     gtk_file_filter_add_pattern(f, "*.gen");
@@ -186,21 +224,23 @@ void addTextColumn(GtkCtx* c, const char* title, int col, gfloat xalign) {
 
 namespace launcher {
 
-std::string runNative(const std::string& preselect) {
+LaunchChoice runNative(const std::string& preselect, AudioProfiles& audio) {
     State st = makeState(preselect);   // общий скан + предвыбор (печатает список найденных ROM)
 
     if (!gtk_init_check(nullptr, nullptr)) {
         std::fprintf(stderr, "launcher: GTK init failed, using autodetected ROM\n");
-        return preselect;              // без дисплея — как SDL-фолбэк при сбое init
+        return {preselect, {}};              // без дисплея — как SDL-фолбэк при сбое init
     }
 
+    for (;;) {
     GtkCtx c;
     c.entries = &st.entries;
+    c.profiles = &audio;
 
     c.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    { char gt[64]; std::snprintf(gt, sizeof gt, "ZTPP v%s — Select a ROM", ztppVersion());
+    { char gt[64]; std::snprintf(gt, sizeof gt, uiLang::tr("ZTPP v%s — Select a ROM"), ztppVersion());
       gtk_window_set_title(GTK_WINDOW(c.window), gt); }
-    gtk_window_set_default_size(GTK_WINDOW(c.window), 640, 440);
+    gtk_window_set_default_size(GTK_WINDOW(c.window), 640, 520);
     gtk_window_set_position(GTK_WINDOW(c.window), GTK_WIN_POS_CENTER);
     g_signal_connect(c.window, "delete-event", G_CALLBACK(onDelete), &c);
 
@@ -209,7 +249,8 @@ std::string runNative(const std::string& preselect) {
     gtk_container_add(GTK_CONTAINER(c.window), vbox);
 
     GtkWidget* header = gtk_label_new(nullptr);
-    gtk_label_set_markup(GTK_LABEL(header),
+    gtk_label_set_markup(GTK_LABEL(header), uiLang::russian() ?
+        "<b>Zero Tolerance — Порт на C++</b>\n<span size='small'>Выберите ROM, перетащите файл в окно или нажмите «Обзор…»</span>" :
         "<b>Zero Tolerance — C++ Port</b>\n<span size='small'>Select a ROM to launch  ·  drag &amp; drop or Browse to add one</span>");
     gtk_label_set_xalign(GTK_LABEL(header), 0.0f);
     gtk_box_pack_start(GTK_BOX(vbox), header, FALSE, FALSE, 0);
@@ -219,10 +260,10 @@ std::string runNative(const std::string& preselect) {
                                  G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN);
     c.tree = gtk_tree_view_new_with_model(GTK_TREE_MODEL(c.store));
     gtk_tree_view_set_grid_lines(GTK_TREE_VIEW(c.tree), GTK_TREE_VIEW_GRID_LINES_HORIZONTAL);
-    addTextColumn(&c, "File",   COL_FILE,   0.0f);
-    addTextColumn(&c, "Build",  COL_BUILD,  0.0f);
-    addTextColumn(&c, "Size",   COL_SIZE,   1.0f);
-    addTextColumn(&c, "Status", COL_STATUS, 0.0f);
+    addTextColumn(&c, uiLang::tr("File"),   COL_FILE,   0.0f);
+    addTextColumn(&c, uiLang::tr("Build"),  COL_BUILD,  0.0f);
+    addTextColumn(&c, uiLang::tr("Size"),   COL_SIZE,   1.0f);
+    addTextColumn(&c, uiLang::tr("Status"), COL_STATUS, 0.0f);
     g_signal_connect(c.tree, "row-activated", G_CALLBACK(onRowActivated), &c);
     g_signal_connect(gtk_tree_view_get_selection(GTK_TREE_VIEW(c.tree)), "changed", G_CALLBACK(onSelChanged), &c);
 
@@ -241,15 +282,64 @@ std::string runNative(const std::string& preselect) {
     gtk_box_pack_start(GTK_BOX(vbox), c.detail1, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), c.detail2, FALSE, FALSE, 0);
 
+    c.controls = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_box_pack_start(GTK_BOX(vbox), c.controls, FALSE, FALSE, 0);
+    auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    auto* sliders = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(c.controls), row, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(c.controls), sliders, FALSE, FALSE, 0);
+    c.hardware = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(c.hardware), uiLang::tr("Original YM2612"));
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(c.hardware), uiLang::tr("Dual YM2612"));
+    c.voice = gtk_check_button_new_with_label(uiLang::tr("Voice"));
+    c.sound = gtk_check_button_new_with_label(uiLang::tr("Sound"));
+    c.music = gtk_check_button_new_with_label(uiLang::tr("Music"));
+    c.pcm = gtk_check_button_new_with_label(uiLang::tr("PCM MUSIC"));
+    for (auto* widget : {gtk_label_new(uiLang::tr("Audio")), c.hardware, c.sound, c.music, c.pcm, c.voice})
+        gtk_box_pack_start(GTK_BOX(row), widget, FALSE, FALSE, 0);
+    c.volume = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 100, 1);
+    c.pcmVolume = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 100, 1);
+    gtk_box_set_homogeneous(GTK_BOX(sliders), TRUE);
+    auto addSlider = [&](const char* title, GtkWidget* slider) {
+        auto* column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_box_pack_start(GTK_BOX(column), gtk_label_new(title), FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(column), slider, TRUE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(sliders), column, TRUE, TRUE, 0);
+        gtk_scale_set_value_pos(GTK_SCALE(slider), GTK_POS_RIGHT);
+        g_signal_connect(slider, "value-changed", G_CALLBACK(audioChanged), &c);
+        return column;
+    };
+    addSlider(uiLang::tr("Volume (%)"), c.volume);
+    auto* pcmColumn = addSlider(uiLang::tr("PCM music volume (%)"), c.pcmVolume);
+    g_object_bind_property(c.pcm, "active", pcmColumn, "sensitive", G_BINDING_SYNC_CREATE);
+    g_signal_connect(c.hardware, "changed", G_CALLBACK(audioChanged), &c);
+    for (auto* toggle : {c.sound, c.music, c.pcm, c.voice})
+        g_signal_connect(toggle, "toggled", G_CALLBACK(audioChanged), &c);
+
     // Кнопки: Browse слева, Quit+Play справа
     GtkWidget* hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget* browse = gtk_button_new_with_label("Browse…");
-    GtkWidget* quit   = gtk_button_new_with_label("Quit");
-    c.play            = gtk_button_new_with_label("Play");
+    GtkWidget* browse = gtk_button_new_with_label(uiLang::tr("Browse…"));
+    GtkWidget* quit   = gtk_button_new_with_label(uiLang::tr("Quit"));
+    c.play            = gtk_button_new_with_label(uiLang::tr("Play"));
     g_signal_connect(browse,  "clicked", G_CALLBACK(onBrowse), &c);
     g_signal_connect(quit,    "clicked", G_CALLBACK(onQuit),   &c);
     g_signal_connect(c.play,  "clicked", G_CALLBACK(onPlay),   &c);
     gtk_box_pack_start(GTK_BOX(hbox), browse, FALSE, FALSE, 0);
+    c.levelHack = gtk_check_button_new_with_label(uiLang::tr("Level Hack"));
+    gtk_box_pack_start(GTK_BOX(hbox), c.levelHack, FALSE, FALSE, 0);
+    g_signal_connect(c.levelHack, "toggled", G_CALLBACK(+[](GtkToggleButton* button, gpointer data) {
+        gtk_widget_set_sensitive(GTK_WIDGET(data), gtk_toggle_button_get_active(button));
+    }), c.play);
+    auto* language = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(language), "English");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(language), "Русский");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(language), uiLang::russian() ? 1 : 0);
+    gtk_widget_set_tooltip_text(language, "Language / Язык");
+    gtk_box_pack_start(GTK_BOX(hbox), language, FALSE, FALSE, 0);
+    g_signal_connect(language, "changed", G_CALLBACK(+[](GtkComboBox*, gpointer data) {
+        static_cast<GtkCtx*>(data)->result = LR_LANGUAGE;
+        gtk_main_quit();
+    }), &c);
     gtk_box_pack_end(GTK_BOX(hbox), c.play, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(hbox), quit,   FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), hbox, FALSE, FALSE, 0);
@@ -271,12 +361,15 @@ std::string runNative(const std::string& preselect) {
     gtk_main();
 
     std::string out = (c.result == LR_PLAY) ? c.selectedPath : std::string();
+    st.sel = selectedIndex(&c);
     gtk_widget_destroy(c.window);
     while (gtk_events_pending()) gtk_main_iteration();   // дать окну закрыться
 
-    if (!out.empty()) { saveLastRom(out); std::printf("launcher: selected %s\n", out.c_str()); }
+    if (c.result == LR_LANGUAGE) { uiLang::toggle(); continue; }
+    if (!out.empty()) { std::printf("launcher: selected %s\n", out.c_str()); }
     else                std::printf("launcher: no ROM selected, exit\n");
-    return out;
+    return selectedRom(st, out);
+    }
 }
 
 } // namespace launcher

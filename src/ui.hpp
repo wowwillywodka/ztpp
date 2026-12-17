@@ -5,6 +5,7 @@
 #include "font8x8.hpp"
 #include "tuning.hpp"     // playerPhysics/gameDistOctagonal — тумблеры reference-точности (меню)
 #include "keybind.hpp"   // переназначаемые клавиши (страница CONTROLS)
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -12,22 +13,22 @@
 #include <string>
 
 // ---- Настройки ПРЕЗЕНТАЦИИ (вариант A: внутренний рендер фикс., меняем только финальный блит в окно) ----
-//   aspect: 0 = 4:3 (как ЭЛТ-оригинал), 1 = 1:1 (квадратный пиксель, чётко), 2 = stretch (на всё окно).
+//   aspect: 0 = 4:3 (как ЭЛТ-оригинал), 1 = 1:1 (квадратный пиксель, чётко), 2 = stretch (на всё окно), 3 = 16:10.
 //   filter: false = nearest (чёткие пиксели), true = linear (сглаживание). fullscreen — borderless desktop.
 inline int&  presentAspect()     { static int a = 0; return a; }
 inline bool& presentLinear()     { static bool l = false; return l; }
 inline bool& presentFullscreen() { static bool f = false; return f; }
 inline const char* presentAspectName() {
-    switch (presentAspect()) { case 1: return "1:1 (square)"; case 2: return "Stretch"; default: return "4:3 (CRT)"; }
+    switch (presentAspect()) { case 1: return "1:1 (square)"; case 2: return "Stretch"; case 3: return "16:10"; default: return "4:3 (CRT)"; }
 }
 // Карта: показывать cell ID (hex-код клетки) поверх значков. Переключается в настройках.
 inline bool& mapShowIds() { static bool s = false; return s; }
 // TAB-карта: false = МЕНЮ ПАУЗЫ (хедер здание/этаж + SECURED, как ориг.); true = плоская FULL MAP. Тумблер настроек.
 inline bool& pauseFullMap() { static bool s = false; return s; }
-// РЕНДЕР-МАСШТАБ: внутренний fb = 640×RS (1/2/3). Игра/кокпит апскейлятся (та же картинка), но оверлеи (радар, cell ID,
-// текст) рисуются на бо́льшем числе пикселей → мельче/чётче. Применяется при старте (меню сохраняет, действует с перезапуска).
-inline int& presentRenderScale() { static int s = 1; return s; }
-inline int  uiScale() { return presentRenderScale(); }   // масштаб меню/HUD-текста = RS
+// BZT June: открывать автоматическую карту целиком с начала эпизода.  Настройка
+// сохранена в профиле, но используется только June-веткой карты/радара.
+inline bool& bztRevealAllMaps() { static bool s = false; return s; }
+inline constexpr int uiScale() { return 1; }
 
 // ---- Текст битмап-шрифтом 8x8 ----
 // Настоящий ZT-шрифт (Letters), ставится из main после загрузки GameData. Если у символа есть
@@ -74,6 +75,12 @@ inline void drawTextFontC(FB& fb, int cx, int y, const char* s, uint32_t col, in
 }
 
 // ---- Большой шрифт ZT (Font_grph 8×16, ЦВЕТНОЙ со своей палитрой): меню/настройки/сюжет/пауза ----
+int menuTextWidth(const char* text, int scale);
+void drawMenuText(FB& fb, int x, int y, const char* text, int scale);
+void drawLauncherText(FB& fb, int x, int y, const char* text, uint32_t color, int scale);
+void drawLauncherTextC(FB& fb, int x, int y, const char* text, uint32_t color, int scale);
+ZtFontBig makeMenuFont(const ZtFontBig& original);
+const ZtFontBig& menuLatinFont();
 inline const ZtFontBig* g_uiFontBig = nullptr;   // ставится из main после загрузки GameData
 // ⭐ПАЛИТРА ТЕКСТА ЭКРАНА ОПЦИЙ (ROM CRAM line3 0x1CDAE = gd.pauseTextPal): ESC-меню рисуется ею через palOv.
 inline const uint32_t* g_uiOptPal   = nullptr;   // 16 ARGB или nullptr (тогда родная жёлтая палитра Font_grph)
@@ -81,7 +88,7 @@ inline const uint32_t* g_uiOptPal   = nullptr;   // 16 ARGB или nullptr (то
 inline const uint32_t* g_uiOptArrow = nullptr;
 // ⭐КУРСОР-СКОБКА ЭКРАНА ПАРОЛЯ (ROM тайл 0x243, 8×8 ARGB @gd.pwCursor) или nullptr → векторные уголки.
 inline const uint32_t* g_pwCursor = nullptr;
-inline int& menuSel() { static int s = 0; return s; }   // индекс пункта корневого ESC-меню (клавиатура + стрелка-курсор)
+
 inline bool& menuPreGame() { static bool p = false; return p; }   // ⭐OPTIONS открыты ДО геймплея (с титула) → показывать PASSWORD
 
 // mono=true → все непрозрачные пиксели глифа красятся в col; palOv → рендер родными ИНДЕКСАМИ глифа через
@@ -166,47 +173,56 @@ inline void fbFadeOutMD(FB& fb, int t) {
         p = 0xFF000000u | ((uint32_t)MD_DAC[r]<<16) | ((uint32_t)MD_DAC[g]<<8) | (uint32_t)MD_DAC[b];
     }
 }
+
+void fbFadeGameplayIn(FB& fb, int vblank);
+
+// BZT June $54078: one component changes by one Mega Drive colour step (2 in
+// CRAM) every other VBlank; components rotate 1,2,0.  Once no component changes,
+// its caller $1C88/$1C10 waits another 0x14 such updates before returning.
+inline constexpr int JUNE_PALETTE_FADE_UPDATES = 3 * 7 + 0x14;
+inline constexpr int JUNE_PALETTE_FADE_VBLANKS = 2 * JUNE_PALETTE_FADE_UPDATES;
+inline void fbFadeJunePaletteMD(FB& fb, int vblank, bool out) {
+    const int updates = std::min(JUNE_PALETTE_FADE_UPDATES, vblank / 2);
+    const int phase0 = updates / 3;
+    const int phase1 = (updates + 2) / 3;
+    const int phase2 = (updates + 1) / 3;
+    // After all seven 3-bit steps, the final scene palette is already in CRAM.
+    if (!out && phase0 >= 7 && phase1 >= 7 && phase2 >= 7) return;
+    if (out && updates == 0) return;
+    for (auto& p : fb.px) {
+        int c[3] = {
+            (int)(((p >> 16) & 0xFF) * 7 / 255),
+            (int)(((p >> 8)  & 0xFF) * 7 / 255),
+            (int)((p & 0xFF) * 7 / 255),
+        };
+        const int step[3] = { phase0, phase1, phase2 };
+        for (int i = 0; i < 3; ++i)
+            c[i] = out ? std::max(0, c[i] - step[i]) : std::min(c[i], step[i]);
+        p = 0xFF000000u | ((uint32_t)MD_DAC[c[0]] << 16) |
+            ((uint32_t)MD_DAC[c[1]] << 8) | (uint32_t)MD_DAC[c[2]];
+    }
+}
 inline void fbBox(FB& fb, const Rect& r, uint32_t fill, uint32_t border) {
     fb.rect(r.x, r.y, r.w, r.h, fill);
     for (int i = 0; i < r.w; ++i) { fb.put(r.x + i, r.y, border); fb.put(r.x + i, r.y + r.h - 1, border); }
     for (int i = 0; i < r.h; ++i) { fb.put(r.x, r.y + i, border); fb.put(r.x + r.w - 1, r.y + i, border); }
 }
 
-// ---- Геометрия меню (база 640x640, всё ×uiScale() для render-scale) ----
-// ⭐СТРУКТУРА МЕНЮ (2026-07-17): ESC → КОРЕНЬ (малый чёрный бокс, Font_grph как в ZT OPTIONS):
-// CONTINUE / NEW GAME / OPTIONS / EXIT / *DEBUG*. OPTIONS и DEBUG — ПОЛНОЭКРАННЫЕ чёрные (как ориг. OPTIONS).
+// Port menus share the 320x224 presentation area with the original screens.
 inline int& menuMode() { static int m = 0; return m; }       // 0=корень, 1=OPTIONS, 2=DEBUG, 3=SAVE, 4=LOAD, 5=ABOUT
 namespace menu {
-    const int NPAGE_OPT = 4;                                 // OPTIONS: VIDEO / AUDIO / GAME / CONTROLS
+    const int PAD_PAGE = 4;
+    const int NPAGE_OPT = PAD_PAGE + 1;
     const int NPAGE_DBG = 2;                                 // DEBUG: 2 страницы тумблеров/ползунков
     const int CTRL_PAGE = 3;                                 // страница переназначения клавиш (в OPTIONS)
     const int NROOT = 8;                                     // пунктов в корне (+ABOUT 2026-07-22)
-    inline int K()  { return uiScale(); }                   // масштаб всего меню = render scale
+    inline constexpr int K() { return uiScale(); }
     // ⭐ЕДИНЫЙ РЕГИОН ПРЕЗЕНТАЦИИ: все экраны (игра/пауза/меню) живут в 640×448 (=320×224×2) по центру fb —
     // «скукоженность» (меню-квадрат 640×640 против игры 640×448 при 4:3-блите) устранена.
     inline int OY() { return (FBH - 448 * K()) / 2; }        // верх региона (96·K)
     inline int RY(int y) { return OY() + y * K(); }          // y в 448-пространстве → fb
-    inline int PX() { return 140 * K(); }
-    inline int PY() { return RY(4); }
-    inline int PW() { return 360 * K(); }
-    inline int PH() { return 440 * K(); }
-    inline Rect rootBox()      { int k = K(); return {FBW/2 - 130*k, RY(50), 260*k, 356*k}; }   // 8 пунктов (ABOUT)
-    inline Rect rootBtn(int i) { int k = K(); return {FBW/2 - 110*k, RY(50 + 44 + i*38), 220*k, 34*k}; }
-    inline int sliderY(int i) { static const int y[4] = {44, 92, 140, 188}; return RY(y[i]); }
-    inline Rect minusBtn(int i) { int k = K(); return {PX() + 20*k,  sliderY(i) + 18*k, 30*k, 24*k}; }
-    inline Rect bar(int i)      { int k = K(); return {PX() + 58*k,  sliderY(i) + 18*k, 240*k, 24*k}; }
-    inline Rect plusBtn(int i)  { int k = K(); return {PX() + 306*k, sliderY(i) + 18*k, 30*k, 24*k}; }
-    inline Rect tog(int j)      { int k = K(); return {PX() + 20*k, RY(238 + j*32), PW() - 40*k, 26*k}; }
-    inline Rect pwBtn()         { int k = K(); return {PX() + 20*k, RY(344), PW() - 40*k, 22*k}; }   // ⭐OPTIONS (пред-геймплей): ENTER PASSWORD
-    inline Rect pageBtn()       { int k = K(); return {PX() + 20*k, RY(368), PW() - 40*k, 22*k}; }
-    inline Rect saveBtn()       { int k = K(); return {PX() + 20*k, RY(392), PW() - 40*k, 22*k}; }
-    inline Rect quitBtn()       { int k = K(); return {PX() + 20*k, RY(416), PW() - 40*k, 15*k}; }
-    inline Rect resumeBtn()     { int k = K(); return {PX() + 20*k, RY(432), PW() - 40*k, 15*k}; }
-    inline Rect rscaleBtn()     { int k = K(); return {PX() + 20*k, sliderY(0), PW() - 40*k, 24*k}; }  // VIDEO: render scale
-    inline Rect ctrlPresetBtn(int p){ int k = K(); return {PX() + (22 + p*84)*k, RY(42), 78*k, 24*k}; }   // CONTROLS: пресеты
-    // CONTROLS: 12 клавиш — шаг 22 / высота 18 (было 24/22: последние строки налезали на PASSWORD/PAGE; юзер: «не влезают»)
-    inline Rect ctrlKeyBtn(int i){ int k = K(); return {PX() + 196*k, RY(60 + i*22), 148*k, 18*k}; }
-    inline Rect slotBtn(int i)  { int k = K(); return {PX() + 20*k, RY(50 + i*50), PW() - 40*k, 42*k}; }  // SAVE/LOAD: слоты
+    Rect bar(int slot);
+    Rect audioTog(int index);
 }
 
 enum MenuAction {
@@ -218,17 +234,19 @@ enum MenuAction {
     MA_ES_DEC, MA_ES_INC, MA_ES_BAR,     // 13..15 СКОРОСТЬ ВРАГОВ
     MA_WA_DEC, MA_WA_INC, MA_WA_BAR,     // замедление анимации стен
     MA_MS_DEC, MA_MS_INC, MA_MS_BAR,     // чувствительность мыши
-    MA_REND, MA_NOCLIP, MA_REFERENCE, MA_ENEMIES, MA_MAP, MA_MAPIDS, MA_PAUSEFULLMAP,
-    MA_ASPECT, MA_FILTER, MA_FULLSCREEN, MA_RSCALE,      // СТР.3 видео: аспект / фильтр / фуллскрин / render scale
+    MA_REND, MA_NOCLIP, MA_REFERENCE, MA_ENEMIES, MA_MAP, MA_MAPIDS, MA_PAUSEFULLMAP, MA_BZT_REVEALMAP,
+    MA_ASPECT, MA_FILTER, MA_FULLSCREEN,                 // видео: аспект / фильтр / фуллскрин
     MA_PHYSICS, MA_GAMEDIST, MA_INVUNLIM, MA_SND,        // СТР.4 точность: физика / дистанция / инвентарь / звук вкл-выкл
     MA_SV_DEC, MA_SV_INC, MA_SV_BAR,                     // громкость звука
+    MA_PCM_VOL_DEC, MA_PCM_VOL_INC, MA_PCM_VOL_BAR,
     MA_ET_DEC, MA_ET_INC, MA_ET_BAR,                     // масштаб тик-таймеров врагов (enemyTimerScale)
-    MA_VP_DEC, MA_VP_INC, MA_VP_BAR,                     // темп озвучки сообщений (voicePace, 0=выкл)
-    MA_MUSIC,                                            // музыка вкл/выкл (заставки/лифт)
-    MA_PAGE, MA_SAVE, MA_QUIT, MA_RESUME,
+    MA_VOICE,
+    MA_MUSIC, MA_PCM_MUSIC, MA_SOUND_HARDWARE,                                            // музыка вкл/выкл (заставки/лифт)
+    MA_PAGE, MA_PREV_PAGE, MA_PREV_ASPECT, MA_SAVE, MA_QUIT, MA_RESUME,
     MA_NEWGAME, MA_OPTIONS, MA_DEBUG, MA_BACK,           // ⭐корневое ESC-меню / возврат из подменю
     MA_SAVEGAME, MA_LOADGAME,                            // ⭐корень: открыть меню слотов SAVE/LOAD
-    MA_FPSINV, MA_SB_DEC, MA_SB_INC, MA_SB_BAR,          // ⭐fps-инвариантность + sim base fps
+    MA_CAMERA_INTERP, MA_SB_DEC, MA_SB_INC, MA_SB_BAR,   // camera interpolation and simulation rate
+    MA_LANGUAGE, MA_MEGA_SCALING, MA_ENEMY_COUNT,
     MA_INTRES,                                           // ⭐эксперимент: внутр. разрешение вида (SSAA 1..4)
     MA_PASSWORD,                                         // ⭐корень ESC: открыть экран ввода пароля (ROM 58054)
     MA_ABOUT,                                            // ⭐корень ESC: экран ABOUT (версия/инфо о порте)
@@ -237,51 +255,17 @@ enum MenuAction {
     MA_KEYBIND = 220      // CONTROLS: MA_KEYBIND + action (0..GA_COUNT-1) — клик по кнопке-клавише действия
 };
 
-// Действие корневого ESC-меню по индексу пункта (0..NROOT-1) — общее для клика и клавиатуры (menuSel).
-// (PASSWORD в корне НЕТ — он только в пред-геймплейных OPTIONS, как в оригинале.)
-inline MenuAction rootAction(int i) {
-    static const MenuAction A[menu::NROOT] = {
-        MA_RESUME, MA_NEWGAME, MA_SAVEGAME, MA_LOADGAME, MA_OPTIONS, MA_ABOUT, MA_QUIT, MA_DEBUG };
-    return (i >= 0 && i < menu::NROOT) ? A[i] : MA_NONE;
+namespace menu {
+    // All keyboard and mouse input resolves to the same actions.
+    bool hover(int x, int y, int page, bool bzt);
+    void move(int direction, int page, bool bzt);
+    MenuAction activate(int direction, int page, bool bzt);
+    void resetCursor();
 }
+MenuAction menuHit(int mx, int my, int page, bool bztBuild, double& frac);
 
-// Хит-тест клика (с учётом СТРАНИЦЫ). Для *_BAR возвращает долю 0..1 в frac.
-MenuAction menuHit(int mx, int my, int page, double& frac);   // ui.cpp
-
-// Один ползунок: лейбл + [-] [полоса+значение] [+]
-inline void drawSlider(FB& fb, int i, const char* label, double val, double lo, double hi, const char* valstr) {
-    using namespace menu;
-    int k = K();
-    drawText(fb, PX() + 20*k, sliderY(i), label, 0xFFD8E0EAu, 2*k);
-    Rect mb = minusBtn(i), b = bar(i), pb = plusBtn(i);
-    fbBox(fb, mb, 0xFF38465Cu, 0xFF6A7E96u); drawTextC(fb, mb.x + mb.w / 2, mb.y + 6*k, "-", 0xFFFFFFFFu, 2*k);
-    fbBox(fb, pb, 0xFF38465Cu, 0xFF6A7E96u); drawTextC(fb, pb.x + pb.w / 2, pb.y + 6*k, "+", 0xFFFFFFFFu, 2*k);
-    // полоса: трек + заливка по доле + рамка (рамку рисуем вручную, чтобы не затереть заливку)
-    double f = (val - lo) / (hi - lo); if (f < 0) f = 0; if (f > 1) f = 1;
-    fb.rect(b.x, b.y, b.w, b.h, 0xFF1C2430u);
-    fb.rect(b.x, b.y, (int)(b.w * f), b.h, 0xFF3A6EA8u);
-    const uint32_t brd = 0xFF6A7E96u;
-    for (int j = 0; j < b.w; ++j) { fb.put(b.x + j, b.y, brd); fb.put(b.x + j, b.y + b.h - 1, brd); }
-    for (int j = 0; j < b.h; ++j) { fb.put(b.x, b.y + j, brd); fb.put(b.x + b.w - 1, b.y + j, brd); }
-    drawTextC(fb, b.x + b.w / 2, b.y + 6*k, valstr, 0xFFFFFFFFu, 2*k);
-}
-inline void drawBtn(FB& fb, const Rect& r, const char* label, uint32_t fill, uint32_t border) {
-    fbBox(fb, r, fill, border);
-    drawTextC(fb, r.x + r.w / 2, r.y + (r.h - 16 * menu::K()) / 2, label, 0xFFFFFFFFu, 2 * menu::K());
-}
-
-// Полная отрисовка меню поверх кадра.
-void drawMenu(FB& fb, double mv, double tn, double st, int fps, double espd, int page, bool faithful, bool noclip, bool reference, bool enemiesOn, bool gameMap, const char* status);   // ui.cpp
+void drawMenu(FB& fb, double mv, double tn, int fps, double espd, int page, bool noclip, bool enemiesOn, bool bztBuild, const char* status);   // ui.cpp
 
 // ---- Настройки: файл key=value ----
 void saveSettings(const char* path, double mv, double tn, double st, int fps, double es, bool fa, bool nc, bool ref, bool en, bool gm);   // ui.cpp
-// Ранний ридер ТОЛЬКО render_scale (нужен до создания fb/окна — задаёт их размер). 1..3.
-inline int loadRenderScaleEarly(const char* path) {
-    std::ifstream f(path); std::string line;
-    while (std::getline(f, line)) {
-        size_t eq = line.find('='); if (eq == std::string::npos) continue;
-        if (line.substr(0, eq) == "render_scale") { int v = std::atoi(line.substr(eq + 1).c_str()); return v < 1 ? 1 : (v > 3 ? 3 : v); }
-    }
-    return 1;   // дефолт ×1 (= ztpp_settings.ini)
-}
 bool loadSettings(const char* path, double& mv, double& tn, double& st, int& fps, double& es, bool& fa, bool& nc, bool& ref, bool& en, bool& gm);   // ui.cpp

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # ⭐ВЕРСИЯ ПРОЕКТА — источник истины (транслируется в код дефайном ZTPP_VERSION; см. src/version.hpp)
-project(ztpp VERSION 0.8 LANGUAGES CXX C)
+project(ztpp VERSION 0.8.1 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +12,27 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(ZTPP_NO_SDL "Собрать без SDL (только режим --dump)" OFF)
+option(BUILD_TESTING "Build regression tests" OFF)
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(stair_camera_test tests/stair_camera.cpp src/raycaster.cpp
+                 src/render/transit_view.cpp src/rom/level.cpp src/rom/rom.cpp)
+  target_include_directories(stair_camera_test PRIVATE src src/render src/rom)
+  add_test(NAME stair_camera COMMAND stair_camera_test)
+  find_file(ZTPP_TEST_ROM "Zero Tolerance (USA, Europe) (Rev A).gen"
+            PATHS "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/.." NO_DEFAULT_PATH)
+  find_file(ZTPP_TEST_ZTU_ROM NAMES ZEROTOL_1_5.bin ztu.bin
+            PATHS "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/.." "${CMAKE_SOURCE_DIR}/../zt_disasm/ztu/build" NO_DEFAULT_PATH)
+  if(ZTPP_TEST_ROM)
+    add_test(NAME stair_landing_faces COMMAND stair_camera_test "${ZTPP_TEST_ROM}")
+    add_executable(world_render_test tests/world_render.cpp src/raycaster.cpp src/zt_random.cpp
+                   src/render/transit_view.cpp src/render/effect_sprite.cpp src/render/smooth_sprite.cpp
+                   src/rom/background.cpp src/rom/enemy_sprites.cpp src/rom/gamedata.cpp
+                   src/rom/level.cpp src/rom/rom.cpp)
+    target_include_directories(world_render_test PRIVATE src src/render src/rom)
+    add_test(NAME world_render COMMAND world_render_test "${ZTPP_TEST_ROM}")
+  endif()
+endif()
 
 # ── Multi-TU: исходники собираются из нескольких единиц трансляции ──────────────
 # Раньше проект был unity-build (один main.cpp инклудил все .hpp). Теперь определения
@@ -22,11 +43,12 @@ file(GLOB_RECURSE ZTPP_CXX_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.c
 # Платформенные нативные лаунчеры (.cpp) добавляются УСЛОВНО ниже (Win32/GTK) — исключаем из
 # общего glob, иначе Windows/GTK-код собирался бы на всех ОС. (macOS-лаунчер — .mm, в glob не попадает.)
 list(REMOVE_ITEM ZTPP_CXX_SOURCES
+  ${CMAKE_SOURCE_DIR}/src/render/pcm_music.cpp
   ${CMAKE_SOURCE_DIR}/src/launcher_win.cpp
   ${CMAKE_SOURCE_DIR}/src/launcher_gtk.cpp)
 
 # Nuked-OPN2 (Yamaha YM2612/YM3438) — vendored C-эмулятор чипа (LGPL 2.1).
-add_executable(ztpp ${ZTPP_CXX_SOURCES} src/opn2/ym3438.c)
+add_executable(ztpp ${ZTPP_CXX_SOURCES} src/opn2/ym3438.c src/z80/z80.c)
 
 # Заголовки модулей резолвятся плоско: `#include "gfx.hpp"` находит src/rom/gfx.hpp и т.д.
 # (физический каталог задаёт границу модуля; общий include-путь избавляет от правки всех #include).
@@ -49,14 +71,33 @@ else()
     pkg_check_modules(SDL2 QUIET IMPORTED_TARGET sdl2)
   endif()
   if(TARGET PkgConfig::SDL2)
-    target_link_libraries(ztpp PRIVATE PkgConfig::SDL2)
+    set(ZTPP_SDL_TARGET PkgConfig::SDL2)
   else()
     find_package(SDL2 REQUIRED)
-    target_link_libraries(ztpp PRIVATE SDL2::SDL2)
+    set(ZTPP_SDL_TARGET SDL2::SDL2)
     # rpath для Homebrew SDL2 на macOS (framework-линковка); на Linux/Windows не нужно
     if(APPLE)
       set_target_properties(ztpp PROPERTIES BUILD_RPATH "/opt/homebrew/lib;/usr/local/lib")
     endif()
+  endif()
+  # Share the decoder implementation across the port and audio tests.
+  add_library(pcm_music STATIC src/render/pcm_music.cpp)
+  target_include_directories(pcm_music PRIVATE src src/rom)
+  target_link_libraries(pcm_music PUBLIC ${ZTPP_SDL_TARGET})
+  if(WIN32 AND TARGET SDL2::SDL2main)
+    target_link_libraries(ztpp PRIVATE SDL2::SDL2main)
+  endif()
+  target_link_libraries(ztpp PRIVATE pcm_music)
+  if(BUILD_TESTING)
+    add_executable(gamepad_test tests/gamepad.cpp src/gamepad.cpp src/input.cpp
+                   src/gamepad_menu.cpp src/menu_font.cpp src/language.cpp)
+    target_include_directories(gamepad_test PRIVATE src src/render src/rom)
+    target_link_libraries(gamepad_test PRIVATE ${ZTPP_SDL_TARGET})
+    if(MSVC)
+      target_compile_options(gamepad_test PRIVATE /utf-8)
+    endif()
+    add_test(NAME gamepad COMMAND gamepad_test)
+    set_tests_properties(gamepad PROPERTIES TIMEOUT 20)
   endif()
 endif()
 
@@ -95,4 +136,86 @@ if(UNIX AND NOT APPLE AND NOT ZTPP_NO_SDL)
   else()
     message(STATUS "ztpp: gtk+-3.0 not found — Linux launcher uses SDL fallback")
   endif()
+endif()
+
+if(MSVC)
+  target_compile_options(ztpp PRIVATE /utf-8)
+endif()
+
+if(BUILD_TESTING AND ZTPP_TEST_ROM AND NOT ZTPP_NO_SDL)
+  add_executable(audio_test tests/audio.cpp src/soundtest.cpp src/rom/rom.cpp
+                 src/render/sound.cpp src/render/gems_original.cpp
+                 src/opn2/ym3438.c src/z80/z80.c)
+  add_executable(elevator_test tests/elevator.cpp src/raycaster.cpp src/render/transit_view.cpp
+                 src/rom/level.cpp src/rom/rom.cpp src/render/sound.cpp src/render/gems_original.cpp
+                 src/opn2/ym3438.c src/z80/z80.c)
+  target_include_directories(elevator_test PRIVATE src src/render src/rom)
+  target_include_directories(audio_test PRIVATE src src/render src/rom)
+  target_link_libraries(audio_test PRIVATE pcm_music)
+  target_link_libraries(elevator_test PRIVATE pcm_music)
+  add_test(NAME audio COMMAND audio_test "${ZTPP_TEST_ROM}")
+  add_test(NAME elevator COMMAND elevator_test "${ZTPP_TEST_ROM}")
+  set_tests_properties(audio elevator PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 60)
+endif()
+
+if(BUILD_TESTING AND (ZTPP_TEST_ROM OR ZTPP_TEST_ZTU_ROM) AND NOT ZTPP_NO_SDL)
+  add_library(weapon_test_support STATIC src/profile.cpp src/rom/rom_identity.cpp src/menu_font.cpp src/language.cpp src/weapons.cpp src/actors.cpp src/zt_random.cpp
+              src/raycaster.cpp src/render/transit_view.cpp src/render/effect_sprite.cpp src/render/smooth_sprite.cpp
+              src/rom/gamedata.cpp src/rom/background.cpp src/rom/enemy_sprites.cpp
+              src/rom/level.cpp src/rom/rom.cpp src/render/sound.cpp src/render/gems_original.cpp
+              src/opn2/ym3438.c src/z80/z80.c)
+  target_include_directories(weapon_test_support PUBLIC src src/render src/rom)
+  target_link_libraries(weapon_test_support PUBLIC pcm_music)
+  find_file(ZTPP_TEST_GERMAN_ROM NAMES ZEROTOL.BIN "Zero Tolerance (German).BIN" "ZERO TOLERANCE (W).bin"
+            PATHS "${CMAKE_SOURCE_DIR}/build" "${CMAKE_SOURCE_DIR}/.." NO_DEFAULT_PATH)
+  if(ZTPP_TEST_ROM AND ZTPP_TEST_GERMAN_ROM)
+    add_executable(german_test tests/german.cpp src/launcher_data.cpp src/audio_settings.cpp)
+    target_link_libraries(german_test PRIVATE weapon_test_support)
+    add_test(NAME german COMMAND german_test "${ZTPP_TEST_ROM}" "${ZTPP_TEST_GERMAN_ROM}")
+    set_tests_properties(german PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 60)
+  endif()
+  set(ZTPP_TRANSLATION_DIR "${CMAKE_SOURCE_DIR}/../zt_rus_roms" CACHE PATH "Local ZT Russian translation fixtures")
+  if(IS_DIRECTORY "${ZTPP_TRANSLATION_DIR}")
+    add_executable(translations_test tests/translations.cpp src/translation.cpp src/launcher_data.cpp src/audio_settings.cpp)
+    target_link_libraries(translations_test PRIVATE weapon_test_support)
+    add_test(NAME translations COMMAND translations_test "${ZTPP_TRANSLATION_DIR}")
+    set_tests_properties(translations PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 60)
+  endif()
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND AND ZTPP_TEST_ROM)
+    add_executable(level_hack_test tests/level_hack.cpp src/launcher_data.cpp src/audio_settings.cpp)
+    target_link_libraries(level_hack_test PRIVATE weapon_test_support)
+    add_test(NAME level_hack COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/level_hack.py"
+             $<TARGET_FILE:level_hack_test> $<TARGET_FILE:ztpp> "${ZTPP_TEST_ROM}" "${ZTPP_TEST_ZTU_ROM}")
+
+    add_executable(pcm_music_test tests/pcm_music.cpp src/audio_settings.cpp
+                   src/launcher_audio_sdl.cpp src/launcher_data.cpp src/ui.cpp src/soundtest.cpp)
+    target_link_libraries(pcm_music_test PRIVATE weapon_test_support)
+    add_test(NAME pcm_music COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/pcm_music.py"
+             $<TARGET_FILE:pcm_music_test> "${ZTPP_TEST_ROM}" "${ZTPP_TEST_ZTU_ROM}")
+    set_tests_properties(pcm_music PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 60)
+  endif()
+  if(ZTPP_TEST_ZTU_ROM)
+    add_executable(ztu_campaign_test tests/ztu_campaign.cpp src/briefing.cpp src/select_screen.cpp)
+    target_link_libraries(ztu_campaign_test PRIVATE weapon_test_support)
+    add_test(NAME ztu_campaign COMMAND ztu_campaign_test "${ZTPP_TEST_ZTU_ROM}")
+  endif()
+  foreach(name pause_map menu_font menu_navigation voice_timing walking_view player_damage world_state hitscan melee_hud flame grenade enemy_doors enemy_parity enemy_sprites bosses inventory billboards objects_and_lighting)
+    add_executable(${name}_test tests/${name}.cpp)
+    target_link_libraries(${name}_test PRIVATE weapon_test_support)
+    if(ZTPP_TEST_ROM)
+      add_test(NAME ${name} COMMAND ${name}_test "${ZTPP_TEST_ROM}")
+      set_tests_properties(${name} PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 60)
+    endif()
+    if(ZTPP_TEST_ZTU_ROM)
+      add_test(NAME ztu_${name} COMMAND ${name}_test "${ZTPP_TEST_ZTU_ROM}")
+      set_tests_properties(ztu_${name} PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 60)
+    endif()
+  endforeach()
+  if(ZTPP_TEST_GERMAN_ROM)
+    add_test(NAME german_objects_and_lighting COMMAND objects_and_lighting_test "${ZTPP_TEST_GERMAN_ROM}")
+    set_tests_properties(german_objects_and_lighting PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 60)
+  endif()
+  target_sources(pause_map_test PRIVATE src/mapview.cpp src/map_icons.cpp src/ui.cpp src/audio_settings.cpp)
+  target_sources(menu_navigation_test PRIVATE src/ui.cpp src/audio_settings.cpp)
 endif()

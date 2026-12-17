@@ -3,7 +3,7 @@
 // Прокрутка по hex-id таблицы 0xc5eb4 (↑/↓, PgUp/PgDn ±16), проигрывание (Enter/Space, авто при
 // листании), СТОП (Backspace/S), подстройка FM-ноты (←/→; дефолт = нота из дизасма p2; R — сброс),
 // длительность удержания FM (клавиши [ / ]). Для сверки «что есть какой звук» на слух с оригиналом.
-// Подключается ПОСЛЕ FB (main.cpp), ui.hpp (drawText/fbBox), sound.hpp.
+// Подключается ПОСЛЕ FB (main.cpp), ui.hpp (drawTextBig), sound.hpp.
 #include "ui.hpp"
 #include "sound.hpp"
 #include <cstdio>
@@ -51,6 +51,11 @@ inline const char* label(int id){
     return "";
 }
 
+void begin();
+void stop();
+void close();
+void drawChannels(FB& fb, Rect panel, int k);
+
 inline void play(){
     int id = cursor(); if (id < 0 || id >= count()) return;
     const snd::SfxDesc& d = snd::sfxTable()[id];
@@ -63,64 +68,6 @@ inline void moveCursor(int dd){
 inline void adjNote(int dd){ init(); int id = cursor(); int v = curNote(id) + dd; if (v < 0) v = 0; if (v > 127) v = 127; noteOv()[id] = v; }
 inline void resetNote(){ init(); noteOv()[cursor()] = -1; }
 
-// ── Отрисовка оверлея (замороженный кадр под ним рисуется вызывающим) ──
-inline void draw(FB& fb){
-    init();
-    const int k = uiScale();
-    // затемняющая подложка панели
-    Rect panel{ 24 * k, 20 * k, FBW - 48 * k, FBH - 40 * k };
-    if (panel.w < 100) panel = Rect{ 8, 8, FBW - 16, FBH - 16 };
-    fbBox(fb, panel, 0xE8101018u, 0xFF7E92AAu);
-
-    const int cx = panel.x + panel.w / 2;
-    drawTextC(fb, cx, panel.y + 6 * k, "SOUND  TEST", 0xFFFFD050u, 2 * k);
-
-    int id = cursor();
-    const snd::SfxDesc& d = snd::sfxTable()[id];
-
-    // строка деталей текущего звука
-    char det[96];
-    if (d.type == 1)
-        std::snprintf(det, sizeof det, "id 0x%02X  FM  patch %d   note %d %s", id, d.p1, curNote(id),
-                      (noteOv()[id] >= 0 ? "(tuned)" : "(rom)"));
-    else if (d.type == 0)
-        std::snprintf(det, sizeof det, "id 0x%02X  MUSIC song %d  (skipped in test)", id, d.p1);
-    else
-        std::snprintf(det, sizeof det, "id 0x%02X  DAC  p1=%d -> sample %d%s", id, d.p1, snd::dacSampleIdx(d),
-                      snd::dacRemap48() ? " (swap 0x30)" : " (raw)");
-    drawTextC(fb, cx, panel.y + 26 * k, det, 0xFF80E0FFu, k);
-    { const char* lb = label(id); if (*lb) drawTextC(fb, cx, panel.y + 36 * k, lb, 0xFF60FF80u, k); }
-
-    // список: окно строк вокруг курсора
-    const int rowH   = 9 * k;
-    const int listTop= panel.y + 50 * k;
-    const int listBot= panel.y + panel.h - 22 * k;
-    const int rows   = (listBot - listTop) / rowH;
-    int first = id - rows / 2; if (first < 0) first = 0;
-    if (first + rows > count()) first = count() - rows; if (first < 0) first = 0;
-
-    for (int r = 0; r < rows; ++r){
-        int i = first + r; if (i < 0 || i >= count()) continue;
-        const snd::SfxDesc& e = snd::sfxTable()[i];
-        int y = listTop + r * rowH;
-        bool cur = (i == id);
-        if (cur) fbBox(fb, Rect{ panel.x + 6 * k, y - 1, panel.w - 12 * k, rowH }, 0xFF243450u, 0xFF4A6A9Au);
-        char line[128];
-        if (e.type == 1)
-            std::snprintf(line, sizeof line, "0x%02X  %s  p%-2d  n%-3d %s", i, typeName(e.type), e.p1, curNote(i), label(i));
-        else if (e.type == 0)
-            std::snprintf(line, sizeof line, "0x%02X  %s  song%-2d       %s", i, typeName(e.type), e.p1, label(i));
-        else
-            std::snprintf(line, sizeof line, "0x%02X  %s  s%-3d        %s", i, typeName(e.type), snd::dacSampleIdx(e), label(i));
-        uint32_t col = cur ? 0xFFFFFFFFu : (e.type == 0 ? 0xFF708090u : (e.type == 1 ? 0xFFB8D0E8u : 0xFFC8B090u));
-        drawText(fb, panel.x + 12 * k, y, line, col, k);
-    }
-
-    // футер: подсказки + hold
-    char foot[128];
-    std::snprintf(foot, sizeof foot, "UP/DN id  PgUp/Dn 16  ENTER play  L/R note  BKSP stop  R reset  [ ] hold=%.2fs  F2/ESC exit",
-                  snd::sfxHold());
-    drawTextC(fb, cx, panel.y + panel.h - 12 * k, foot, 0xFFB8C0C8u, k);
-}
+void draw(FB& fb);
 
 }  // namespace sndtest

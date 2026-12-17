@@ -34,7 +34,7 @@ struct PwState {
     bool alive[5]   = {true,true,true,true,true};   // −5714..−5710 (1=жив)
     int  weapons[5] = {0,0,0,0,0};                  // weapon-id 5 слотов (0=пусто), −570f..−570b
     int  ammoN[5]   = {0,0,0,0,0};                  // патроны В ШТУКАХ соответствующих слотов
-    int  hp         = 99;                           // проценты 0..99
+    int  hp         = 100;                          // внутреннее здоровье 0..100
     int  status     = 0;                            // 6 бит: ep·16 + этаж
     bool cheatFull  = false;                        // чит-слово: фулл-лоадаут применён
 };
@@ -78,8 +78,9 @@ inline std::string encode(const PwState& st) {
         }
         putN(raw, pos, v, 3);
     }
-    unsigned hv = (unsigned)((st.hp < 0 ? 0 : st.hp > 99 ? 99 : st.hp) * 64 / 100);
-    if (hv > 63) hv = 63;
+    // FinishSecuredFloorCheckpoint stores the upper edge in the lower bucket.
+    const unsigned hp = st.hp < 0 ? 0 : st.hp > 100 ? 100 : st.hp;
+    const unsigned hv = hp ? (hp * 64 - 1) / 100 : 0;
     putN(raw, pos, hv, 6);
     putN(raw, pos, (unsigned)st.status & 0x3F, 6);
     putN(raw, pos, checksum(raw), 8);                               // 46+8 = 54 бита

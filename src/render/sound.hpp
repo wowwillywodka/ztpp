@@ -14,6 +14,8 @@
 #include <vector>
 #include <cstdint>
 #include <cmath>
+#include <atomic>
+#include <array>
 
 extern "C" {
 #include "opn2/ym3438.h"
@@ -22,17 +24,18 @@ extern "C" {
 namespace snd {
 
 // ── НАСТРОЙКИ ЧИПА ──
-static const double YM_CLOCK   = 7670454.0;            // NTSC мастер-такт YM2612
-static const double NATIVE_RATE = YM_CLOCK / 144.0;    // 53267 Гц — один сэмпл = сумма 24 тактов чипа
-static const int    FM_SFX_CH  = 6;                    // все 6 FM-голосов в общем пуле (ROM: DAC отбирает phys6 только НА ВРЕМЯ PCM)
-
-inline ym3438_t& chip()        { static ym3438_t c; return c; }
+constexpr double YM_CLOCK   = 7670454.0;            // NTSC мастер-такт YM2612
+constexpr double NATIVE_RATE = YM_CLOCK / 144.0;    // 53267 Гц — один сэмпл = сумма 24 тактов чипа
+constexpr int FM_VOICES = 12;
+using ChannelMonitor = std::array<uint8_t, FM_VOICES>; // 0 free, 1 music, 2 SFX, 3 DAC, 4 speech
+ChannelMonitor channelMonitor();
+void setDual(bool enabled);
+bool usingRomDriver();
+ym3438_t& chip(int index = 0);
 inline SDL_AudioDeviceID& dev(){ static SDL_AudioDeviceID d = 0; return d; }
 inline int& devRate()          { static int r = 44100; return r; }
 inline bool& inited()          { static bool b = false; return b; }
 
-// Запись регистра YM2612 с тактированием.  → sound.cpp
-void wr(int port, int addr, int data);
 
 // ── DAC-СЭМПЛ (PCM) ──
 struct Sample { std::vector<uint8_t> pcm; double rate = 10500; };   // u8 unsigned, частота воспроизв.
@@ -56,7 +59,7 @@ void noteToFnum(double note, int& block, int& fnum);           // → sound.cpp 
 
 // ── ГОЛОСА (состояние в аудио-потоке) ──
 struct FmVoice { bool active = false; int ch = 0; int patch = -1; long keyOff = 0, freeAt = 0; long started = 0; };
-struct DacVoice { bool active = false; const Sample* s = nullptr; double pos = 0, step = 1; };
+struct DacVoice { bool active = false, speech = false, enabled = false; long started = 0; const Sample* s = nullptr; double pos = 0, step = 1; };
 // ── SN76489 PSG NOISE (NOISE-патчи 0x97 выстрел-крэш, 0x15) ── ВЕРНО ПО РАЗБОРУ GEMS Z80-драйвера:
 //   16-бит LFSR (белый = бит0^бит3, Sega tap $0009), ПРОГРАММНАЯ GEMS ADSR-огибающая (psg_service $0066)
 //   ведёт 4-бит аттенюацию. Параметры из сырых байт инструмента (см. psgInsts).
@@ -84,14 +87,14 @@ struct NoiseVoice {
     int atk = 0xff, dec = 9, sus = 240, rel = 15, tgt = 0;
     double envAcc = 0; long life = 0;          // тик огибающей / предохранитель по времени
 };
-inline FmVoice*   fmv()   { static FmVoice  v[FM_SFX_CH]; return v; }
-inline DacVoice*  dacv()  { static DacVoice v[6];         return v; }
+inline FmVoice*   fmv()   { static FmVoice  v[FM_VOICES]; return v; }
+inline DacVoice*  dacv()  { static DacVoice v[2];         return v; }
 inline NoiseVoice& noiseV(){ static NoiseVoice n; return n; }
 inline long& nativeClock() { static long t = 0; return t; }   // счётчик нативных сэмплов (аудио-поток)
 
 // FM-голос ch → (part 0/1, ch-offset 0..2, key-маска канала для 0x28).
 inline void chAddr(int ch, int& part, int& cofs, int& keych) {
-    part = ch < 3 ? 0 : 1; cofs = ch % 3; keych = part ? (cofs + 4) : cofs;
+    part = (ch % 6) < 3 ? 0 : 1; cofs = ch % 3; keych = part ? (cofs + 4) : cofs;
 }
 void loadPatch(int ch, const FmPatch& fp);                     // → sound.cpp
 
@@ -114,22 +117,11 @@ struct PsgTone {
 };
 inline PsgTone* psgTones() { static PsgTone v[3]; return v; }
 struct GemsVoice { int owner = -1; int patch = -1; long last = -1, off = 0; int vol = -1; };
-// ⭐ЕДИНЫЙ ПУЛ 6 FM-КАНАЛОВ (GEMS Z80 $17e2, трассировка 2026-07-16): канал = {busy, prio, sfx?}.
-// Алгоритм note-on: (1) СВОЙ канал переиспользуется; (2) свободный (LRU); (3) свободных нет → КРАЖА у
-// занятого с МИНИМАЛЬНЫМ приоритетом, ТОЛЬКО если prio запроса ≥ его; (4) иначе ОТКАЗ — звук НЕ играет
-// (музыку не рвёт). Приоритеты: музыка=1, SFX=2 (SFX крадёт у музыки один худший голос; музыка у SFX — нет).
-inline int* chanPrio() { static int p[6] = {0,0,0,0,0,0}; return p; }   // приоритет ЗАНЯТОГО канала (0=свободен)
-// ROM $17e2: свободный голос, чей ПОСЛЕДНИЙ владелец (запись +3) == запросивший канал, берётся сразу
-// (музыкальный канал липнет к «своему» голосу). Владельцы: 0..15 = каналы музыки, 16+ = SFX (по патчу).
-inline int* voiceLastOwner() { static int p[6] = {-1,-1,-1,-1,-1,-1}; return p; }
-// ROM бит5 записи $17b1: пока DAC играет PCM, FM-голос 5 (phys6) исключён из аллокации (DAC глушит FM ch6).
-inline bool& dacLocked() { static bool b = false; return b; }
-inline bool& dacOn()     { static bool b = false; return b; }   // текущее состояние рег. $2B (DAC enable)
 struct GemsMusic {
-    bool active = false; bool paused = false; int song = -1; int tempo = 120; double acc = 0;
+    bool active = false; bool paused = false; int song = -1; int tempo = 120; double acc = 0; int fraction = 0;
     long tick = 0; int nch = 0;
     bool ptr3 = false;         // ⭐указатели каналов песни: false=2 байта (ZT), true=3 (GEMS-флаг «3», ZTU)
-    GemsChan ch[GEMS_MAX_CH]; GemsVoice voice[6];
+    GemsChan ch[GEMS_MAX_CH]; GemsVoice voice[FM_VOICES];
     std::vector<uint8_t> seq;                                    // копия банка секвенций (окно 64К)
 };
 inline GemsMusic& music() { static GemsMusic m; return m; }
@@ -167,7 +159,12 @@ void musicStop();                                              // → sound.cpp
 void musicSetPaused(bool p);                                   // ⭐пауза GEMS (ROM cmd 0x0D/0x0C: ESC-меню/Tab-карта)
 bool renderMusicWav(int song, double seconds, const char* path);   // отладка: трек → WAV (headless)
 bool musicPlay(int song, int tempo = -1);                      // → sound.cpp (tempo из SFX-таблицы p2, cmd5/0e1d)
-inline int musicCurrent() { return music().active ? music().song : -1; }
+int musicCurrent();
+int musicEvent();
+bool playingPcm();
+bool playUndergroundDefeatMusic();
+void pumpMusic();
+void setMusicOptions(bool enabled, bool pcmEnabled);
 
 // ── SFX-ДЕСКРИПТОРЫ ZT (таблица @0xc5eb4, 3 байта/запись: type,p1,p2) ──
 //   type 0 = МУЗЫКА (секвенция p1); type 1 = FM-патч p1 + НОТА p2 (синт-SFX);
@@ -193,8 +190,14 @@ bool playSfx(int id);                                          // → sound.cpp 
 //   ВЕЖЛИВЫЕ (враги, d740-сайты: `play (гейтится); arm N` — армят даже если звук отброшен),
 //   ПРЯМЫЕ (голос-слова 1e2c6→d796, смерти врагов: гейтятся, НЕ армят).
 // N по сайтам: 0x0F/0x14/0x1E/0x32 vblank ≈ длине сэмпла. plain playSfx = ПРЯМОЙ путь.
-inline int&  dacGateVbl() { static int v = 0; return v; }      // -$58E8 (порт: декремент в mix, 60 Гц)
-inline bool& voiceBusy()  { static bool b = false; return b; } // -$58EA (ставит/чистит HudMessages)
+inline std::atomic<int>& dacGateVbl() { static std::atomic<int> v{0}; return v; }
+struct VoiceWord { uint8_t dur, id; };
+enum class VoiceScene { Direct, Gameplay, LiftStart, Transit, Subway, SubwayFirstDescent, SubwayFirstAscent };
+// The voice table must remain valid until the phrase ends.
+void startVoice(const VoiceWord* words, VoiceScene scene = VoiceScene::Direct);
+void stopVoice();
+int currentVoiceId(); // zero when the phrase has finished
+inline bool voiceBusy() { return currentVoiceId() != 0; }
 bool playSfxPolite(int id, int armVbl);                        // вежливый сайт (d740-класс: враги)
 bool playSfxForce(int id, int armVbl);                         // форс-сайт (оружие: clr гейтов → play → arm)
 void playElevatorHum();                                        // → sound.cpp (лифт: 0x6f одной длинной нотой)
@@ -205,13 +208,17 @@ double takeAudioLockWaitMs();                                  // → sound.cpp:
 // ── ЗАГРУЗКА: таблица DAC-сэмплов + банк FM-патчей + секвенции + SFX-таблица + чип/аудио ──
 // GEMS-банки per-build: ZT samp 0x5E51C / patch 0x5A804 / seq 0x5B0CC / SFX 0xC5EB4;
 // ZTU 0x2EE77 / 0x2981E / 0x2A288 / 0x96848 (GEMS-init пуши @0x96492, sfx = lea (pc) @0x96a7a — verified).
+// BZT June: PCM нет, patch 0x603F4 / seq 0x60CBC / SFX 0x64484 (0xA2 троек; 0x6472A).
 void load(const Rom& rom, size_t sampBase = 0x5E51C, size_t patchBase = 0x5A804,
-          size_t seqBase = 0x5B0CC, size_t sfxBase = 0xC5EB4);   // → sound.cpp
+          size_t seqBase = 0x5B0CC, size_t sfxBase = 0xC5EB4,
+          int sfxEntries = 0xA5);                                // → sound.cpp
 
 // ── СОБЫТИЯ → ИГРОВОЙ SFX-ID (выверено по дизасм-вызовам jsr 0xd740/0xd760 с d0=id) ──
 enum Ev { SFX_HANDGUN, SFX_SHOTGUN, SFX_LASER, SFX_PULSE, SFX_ROCKET, SFX_GRENADE, SFX_EXPLOSION,
           SFX_FLAME, SFX_FOAM, SFX_PICKUP, SFX_HURT, SFX_DOOR, SFX_SWITCH, SFX_ENEMY_HIT,
           SFX_ENEMY_FIRE, SFX_ENEMY_DEATH, SFX_WALL, SFX_ELEVATOR, SFX_GRENADE_BOUNCE, SFX_MENU, SFX__COUNT };
+enum class EnergyCue { Press, Repeat };
+void playZtEnergyShot(Ev event, EnergyCue cue);
 // Карта событие→id ВЫВЕРЕНА по annotated/zt (weapons.asm 12a70 / objects_items / enemy_ai), 2026-07-10.
 inline int* evMap() { static int m[SFX__COUNT] = {
     /*HANDGUN  */ 0x19, /*SHOTGUN */ 0x1d, /*LASER  */ 0x1e, /*PULSE  */ 0x1e, /*ROCKET */ 0x96,   // fire-хендлеры 12eac/1303c/12f62/130de/12ff4

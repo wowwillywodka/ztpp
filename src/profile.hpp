@@ -1,11 +1,7 @@
 #pragma once
-// ztpp — src/profile.hpp: КОНТУР ДАННЫХ на ROM. Настройки и сейвы каждого билда живут в своём
-// каталоге `profiles/<buildKey>/` (zt / ztu / zt_german / …), чтобы прогресс/настройки разных
-// игр не перетирали друг друга. Инициализируется в main сразу после детекта билда.
-// Однократная миграция: старые файлы из корня (ztpp_settings.ini, ztpp_quick.sav, ztpp_saveN.sav)
-// копируются в профиль ZT, если там ещё пусто (не переносим — вдруг рядом старый бинарник).
-// ztpp_launcher.ini остаётся ОБЩИМ (выбор ROM — до детекта билда).
-#include "gamedata.hpp"   // Build/buildKey
+// Original builds retain profiles/zt and profiles/ztu. Only level hacks use
+// profiles/hacks/<SHA-256>. Launcher preferences stay outside game profiles.
+#include "rom_identity.hpp"   // Build/buildKey
 #include <filesystem>
 #include <string>
 #include <cstdio>
@@ -45,25 +41,7 @@ inline std::string profilePath(const std::string& name) {
     return root == "." ? name : root + "/" + name;   // до initProfile: dataRoot (бандл) или cwd (портативно)
 }
 
-inline void initProfile(Build b) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    std::string dir = (dataRoot() == "." ? std::string("profiles/")
-                                          : dataRoot() + "/profiles/") + buildKey(b);
-    fs::create_directories(dir, ec);
-    if (ec) { std::fprintf(stderr, "profile: cannot create %s (%s) - using cwd\n", dir.c_str(), ec.message().c_str()); return; }
-    profileDirRef() = dir;
-    if (b == Build::ZT) {                                    // миграция старых файлов релиза из корня
-        const char* files[] = { "ztpp_settings.ini", "ztpp_quick.sav",
-                                "ztpp_save1.sav", "ztpp_save2.sav", "ztpp_save3.sav",
-                                "ztpp_save4.sav", "ztpp_save5.sav" };
-        for (const char* f : files) {
-            fs::path src = f, dst = fs::path(dir) / f;
-            if (fs::exists(src, ec) && !fs::exists(dst, ec)) {
-                fs::copy_file(src, dst, ec);
-                if (!ec) std::printf("profile: migrated %s -> %s\n", f, dst.string().c_str());
-            }
-        }
-    }
-    std::printf("profile: %s\n", dir.c_str());
-}
+std::filesystem::path profileDirectory(const RomIdentity& id);
+bool initProfile(const RomIdentity& id);
+bool knownLevelHack(const RomIdentity& id);
+bool rememberLevelHack(const RomIdentity& id);

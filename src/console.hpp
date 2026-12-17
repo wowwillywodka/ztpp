@@ -83,7 +83,7 @@ inline void onKey(SDL_Scancode k, bool /*shift*/) {
         default: break;
     }
 }
-// Отрисовка панели (верхняя ~55% экрана), затемнённый фон + лог + строка ввода. sc = render scale (шрифт).
+// Отрисовка панели (верхняя ~55% экрана), затемнённый фон + лог + строка ввода. sc — масштаб шрифта.
 inline void draw(FB& fb, int W, int H, int sc) {
     if (!open_()) return;
     int ph = (int)(H * 0.55);

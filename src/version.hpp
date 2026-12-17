@@ -3,7 +3,7 @@
 #pragma once
 
 #ifndef ZTPP_VERSION
-#define ZTPP_VERSION "0.8"
+#define ZTPP_VERSION "0.8.1"
 #endif
 
 inline const char* ztppVersion() { return ZTPP_VERSION; }

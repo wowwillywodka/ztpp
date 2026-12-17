@@ -2,6 +2,312 @@
 // НЕ в шаблонах рендера и НЕ per-pixel → безопасно вне заголовка (компилируются один раз, не в каждой TU).
 // Горячие хелперы (shade/floorCeil*/bandFor*/rcColumnHitCt/…), предикаты и ШАБЛОНЫ рендера — в raycaster.hpp.
 #include "raycaster.hpp"
+#include "transit_view.hpp"
+
+bool& megaScaling() {
+    static bool enabled = false;
+    return enabled;
+}
+
+bool rcTryOpenDoor(int key) {
+    auto& doors = doorMap();
+    auto it = doors.find(key);
+    if (it != doors.end() && it->second > 0) return false;
+    if (ztReleaseEffects() && it == doors.end() && doors.size() >= ZT_DOOR_CAPACITY) return false;
+    doors[key] = 0.25;
+    return true;
+}
+
+bool rcUpdateDoors(int floor, double px, double py, const Level& lvl) {
+    auto& doors = doorMap();
+    const bool release = ztReleaseEffects();
+    if (!release) {
+        static int lastFloor = -1;
+        if (lastFloor >= 0 && lastFloor != floor) doors.clear();
+        lastFloor = floor;
+    }
+    const int x = int(std::floor(px)), y = int(std::floor(py));
+    const bool inside = lvl.cellIndex(floor, x, y) >= 0;
+    const int key = inside ? doorKey(floor, x, y) : -1;
+    const bool onDoor = inside && cellIsDoor(lvl.cellType(floor, x, y));
+    bool sound = onDoor && rcTryOpenDoor(key);
+
+    // ZT $B35C / ZTU $B598: the record belongs to a floor, occupancy only compares XY.
+    const int area = cellKeyStride() * cellKeyStride();
+    const int playerKey = release ? key % area : onDoor ? key : -1;
+    for (auto it = doors.begin(); it != doors.end();) {
+        const int occupiedKey = release ? it->first % area : it->first;
+        const bool held = playerKey == occupiedKey || doorHoldSet().count(occupiedKey);
+        const double phase = it->second + (held ? 0.25 : -0.25) * simDt();
+        if (!held && phase <= 0) {
+            if (it->second > 0) sound = true;
+            it = doors.erase(it);
+        } else {
+            it->second = std::clamp(phase, 0.0, 1.0);
+            ++it;
+        }
+    }
+    doorHoldSet().clear();
+    return sound;
+}
+
+PanoramaView::PanoramaView(const Camera& camera) {
+    if (ztReleaseEffects()) {
+        night = nvActive();
+        // 1470/15EC. Plane A scroll = (16 - 2*yaw, 4*floor + (offset ASR 5) - 32).
+        // The viewport starts at screen (32,40). Only horizontal scroll is subtracted.
+        const int yaw = camera.angI >= 0 ? camera.angI
+            : (int(std::lround(camDirToAng512(camera))) + 128) & 511;
+        left = HUD_VX - 16 + 2 * yaw + std::floor(2 * camera.yawFraction + 0.5);
+        top = HUD_VY - 32 + 4 * camera.floor + std::floor(camera.cabin / 32.0);
+        return;
+    }
+    const JuneBgMotion& june = juneBgMotion();
+    const double angle = std::atan2(camera.dirY, camera.dirX) * (512.0 / ztmove::PI2);
+    left = 2 * angle - 128 + junePlanAXOffset() - (june.active ? june.drift : 0);
+    top = HUD_VY + 4 * junePlanAFloor(camera.floor) + camera.cabin / 32.0
+        + (june.active ? june.shownVScroll : -32);
+}
+
+void WallAnimator::applyFrame(size_t animation, int frame) {
+    for (const auto& patch : lvl->wallAnims[animation].frames[frame]) {
+        const unsigned offset = patch.first;
+        if (offset + 1 >= live.size() * 2) continue;
+        live[offset / 2] = patch.second;
+        if (mc) mc->invalidate(uint16_t(offset / 16));
+    }
+}
+
+void WallAnimator::init(const Level& level, MetaCache& cache) {
+    lvl = &level;
+    mc = &cache;
+    live.assign(level.texdefT, level.texdefT + 256 * 8);
+    mc->lvl = &level;
+    mc->texdefSrc = live.data();
+    mc->cache.clear();
+    const bool release = ztReleaseEffects();
+    const size_t count = level.wallAnims.size();
+    active = count != 0;
+    // LoadEpisode copies both the base descriptors and the countdown. The
+    // first patch is applied by AnimateWalls only when that countdown expires.
+    frameIdx.assign(count, release ? -1 : 0);
+    counter.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& anim = level.wallAnims[i];
+        counter[i] = release ? (anim.initialCountdown ? anim.initialCountdown : 256)
+                             : std::max(1, int(anim.period));
+        if (!release && !anim.frames.empty()) applyFrame(i, 0);
+    }
+}
+
+void WallAnimator::update() {
+    if (!active) return;
+    for (size_t i = 0; i < lvl->wallAnims.size(); ++i) {
+        const auto& anim = lvl->wallAnims[i];
+        if (anim.frames.empty() || --counter[i] > 0) continue;
+        const int period = anim.period ? anim.period : (ztReleaseEffects() ? 256 : 1);
+        counter[i] = std::max(1, int(std::lround(period * wallAnimSlow())));
+        frameIdx[i] = (frameIdx[i] + 1) % int(anim.frames.size());
+        applyFrame(i, frameIdx[i]);
+    }
+}
+
+void MetaCache::setFloorSign(int floor) {
+    if (signFloor == floor) return;
+    signFloor = floor;
+    invalidate(20);
+}
+
+uint16_t MetaCache::texdefAt(uint16_t meta, int sub) const {
+    // LoadFloor (B92A) replaces the three upper tiles of the landing sign.
+    if (signFloor >= 0 && meta == 20 && (sub == 0 || sub == 2 || sub == 4)) {
+        static constexpr uint16_t digits[] = {0x28,0x29,0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37};
+        const int number = 165 - signFloor;
+        const int place = sub == 0 ? 100 : sub == 2 ? 10 : 1;
+        return number < place ? 0x2e : digits[(number / place) % 10];
+    }
+    return texdefSrc ? texdefSrc[(static_cast<size_t>(meta & 255) * 8) + sub] : lvl->texdef(meta, sub);
+}
+
+// A456..A516. On the turn the body can travel along the landing, but only
+// on the open half of its cell. Run before the renderer samples the offset eye.
+void rcCenterOnStair(Camera& c, const Level& lvl) {
+    const int x = int(c.px), y = int(c.py);
+    int direction = lvl.cellType(c.floor, x, y);
+    if (direction == 0x15 || direction == 0x16) {
+        const int side = direction == 0x15 ? 1 : -1;
+        if (lvl.cellType(c.floor, x + side, y) == 0x17) direction = 0x17;
+        else if (lvl.cellType(c.floor, x - side, y) == 0x3f) direction = 0x3f;
+        else if (lvl.cellType(c.floor, x, y + side) == 0x47) direction = 0x47;
+        else direction = 0x4f;
+    }
+    switch (direction) {
+        case 0x17: c.py = std::max(c.py, y + 0.5); break;
+        case 0x3f: c.py = std::min(c.py, y + 0.5); break;
+        case 0x47: c.px = std::min(c.px, x + 0.5); break;
+        case 0x4f: c.px = std::max(c.px, x + 0.5); break;
+        default: return;
+    }
+    c.pxI = int(std::lround(c.px * 256));
+    c.pyI = int(std::lround(c.py * 256));
+}
+
+int WalkingBob::offsetX(int pixelsPerUnit) const {
+    return int(std::lround(yaw * pixelsPerUnit));
+}
+
+int rcTickWalkingView(Camera& c) {
+    // EC1C adds both velocities during a change of direction. Simultaneous
+    // forward/strafe input is a port extension: count the stronger axis once.
+    const int forward = std::abs(c.fwdV), side = std::abs(c.strafeV);
+    const int speed = !playerPhysics() || c.angI < 0 ? 0
+        : c.diagonalInput ? std::max(forward, side) : forward + side;
+    const unsigned previous = c.walkPhase;
+    c.walkPhase = (previous + speed) & 511;
+    c.walkBob = speed >= 40;
+    // ZT $EBE0 / ZTU $F058: the two halves of the phase table select
+    // $65 and $66 even at speeds below the visual bob threshold.
+    if (!((previous ^ c.walkPhase) & 256)) return 0;
+    return (c.walkPhase & 256) ? 0x66 : 0x65;
+}
+
+Camera rcWalkingView(const Camera& c) {
+    Camera view = c;
+    view.bob = {};
+    if (!c.walkBob || c.angI < 0 || !zAngLUTok()) return view;
+    // ViewDirectionSteps (ECA0), indexed after the phase advance.
+    static constexpr int pitch[] = {1, 0, -1, 0, 1, 0, -1, 0};
+    static constexpr int yaw[] = {0, -1, -2, -1, 0, 1, 2, 1};
+    const unsigned step = (c.walkPhase >> 6) & 7;
+    view.bob = {double(yaw[step]), pitch[step]};
+    view.pitch += view.bob.pitch;
+    view.angI = (c.angI + yaw[step]) & 511;
+    view.ang512 = (view.angI - 128) & 511;
+    view.dirX = zAngLUT()[2 * view.angI] / 256.0;
+    view.dirY = zAngLUT()[2 * view.angI + 1] / 256.0;
+    view.planeX = -view.dirY * 0.66;
+    view.planeY = view.dirX * 0.66;
+    return view;
+}
+
+void rcOffsetEye(Camera& c) {
+    if (zAngLUTok() && c.angI >= 0 && c.yawFraction == 0) {
+        const auto* dir = zAngLUT() + 2 * c.angI;
+        c.px = (std::lround(c.px * 256) - (dir[0] >> 3)) / 256.0;
+        c.py = (std::lround(c.py * 256) - (dir[1] >> 3)) / 256.0;
+    } else if (ztReleaseEffects()) {
+        c.px = (std::lround(c.px * 256) - (std::lround(c.dirX * 256) >> 3)) / 256.0;
+        c.py = (std::lround(c.py * 256) - (std::lround(c.dirY * 256) >> 3)) / 256.0;
+    } else {
+        c.px -= c.dirX / 8;
+        c.py -= c.dirY / 8;
+    }
+}
+
+// Rev A calls B768/B7AA once per scene at BAE6. BlastEm NTSC, Docking Bay
+// and High Rise: first two intervals ~5 VBlanks, then 7, even on through
+// floors. One fixed game tick covers 4 VBlanks at normal game speed.
+static constexpr int vblanksPerTick = 4;
+static constexpr int liftInterval = 7;
+static constexpr int liftStartInterval = 5;
+
+static int liftPhase(int t) {
+    const int start = 2 * liftStartInterval;
+    return t < start ? t % liftStartInterval : (t - start) % liftInterval;
+}
+
+bool rcLiftFrame(const Camera& c) {
+    return c.liftVblanks < 0 || liftPhase(c.liftVblanks) < vblanksPerTick;
+}
+
+// Spread each four-unit step across its whole scene interval for smooth
+// rendering. Keep the integer offset for collisions and floor changes.
+static double liftViewHeight(const Camera& c) {
+    const int t = c.liftVblanks;
+    if (t < 0 || std::abs(c.elevState) != 1) return c.cabin;
+    const int interval = t < 2 * liftStartInterval ? liftStartInterval : liftInterval;
+    const double remaining = 1.0 - double(liftPhase(t)) / interval;
+    return std::clamp(c.cabin + c.elevState * 4.0 * remaining, -64.0, 64.0);
+}
+
+void rcBlendTransit(Camera& c, double oldPitch, double oldCabin, double alpha) {
+    // Interpolate the shaft's forced low bit from the two simulation poses.
+    // Recomputing it from an in-between, odd cabin height makes the shaft bob.
+    const int oldMarker = 1 - (int(std::lround(oldCabin)) & 1);
+    const int newMarker = 1 - (int(std::lround(c.cabin)) & 1);
+    c.shaftMarker = int(std::lround(oldMarker + (newMarker - oldMarker) * alpha));
+    c.cabin = oldCabin + (c.cabin - oldCabin) * alpha;
+    c.pitch = oldPitch + (c.pitch - oldPitch) * alpha;
+}
+
+Camera rcInterpolateView(const Camera& previous, const Camera& current, const Level& level, double alpha) {
+    if (alpha >= 1 || previous.floor != current.floor ||
+        std::abs(current.px - previous.px) + std::abs(current.py - previous.py) >= 1 ||
+        std::abs(current.pitch - previous.pitch) >= 60) return current;
+    if (alpha <= 0 && previous.liftVblanks < 0) return previous;
+    auto blend = [alpha](double a, double b) { return a + (b - a) * alpha; };
+    Camera view = current;
+    view.px = blend(previous.px, current.px);
+    view.py = blend(previous.py, current.py);
+    if (ztReleaseEffects() && previous.angI >= 0 && current.angI >= 0 && zAngLUTok()) {
+        // Keep the walk displacement until projection. One ROM angle unit
+        // spans two native hand pixels and four sight pixels.
+        view.bob.yaw = blend(previous.bob.yaw, current.bob.yaw);
+        view.bob.pitch = int(std::lround(blend(previous.bob.pitch, current.bob.pitch)));
+        // Blend the combined angle so a turn cancelling a step keeps a
+        // stationary view. Keep the original integer fan for wall discovery.
+        const int arc = ((current.angI - previous.angI + 256) & 511) - 256;
+        const int turn = int(std::lround(arc * alpha));
+        view.angI = (previous.angI + turn) & 511;
+        const double fraction = previous.walkBob || current.walkBob ? arc * alpha - turn : 0;
+        view.yawFraction = fraction;
+        view.ang512 = ((view.angI - 128) & 511) + fraction;
+        const int next = (view.angI + (fraction < 0 ? -1 : 1)) & 511;
+        auto component = [&](int axis) {
+            const auto* lut = zAngLUT();
+            const int a = lut[2 * view.angI + axis], b = lut[2 * next + axis];
+            return (a + (b - a) * std::abs(fraction)) / 256.0;
+        };
+        view.dirX = component(0);
+        view.dirY = component(1);
+        view.planeX = -view.dirY * 0.66;
+        view.planeY = view.dirX * 0.66;
+    } else if (previous.dirX != current.dirX || previous.dirY != current.dirY) {
+        double dx = blend(previous.dirX, current.dirX), dy = blend(previous.dirY, current.dirY);
+        const double len = std::hypot(dx, dy);
+        if (len > 1e-6) {
+            view.dirX = dx / len; view.dirY = dy / len;
+            view.planeX = -view.dirY * 0.66; view.planeY = view.dirX * 0.66;
+        }
+        view.angI = -1;
+    }
+    if (!ztReleaseEffects()) {
+        view.pitch = blend(previous.pitch, current.pitch);
+        return view;
+    }
+    rcBlendTransit(view, previous.pitch, previous.cabin, alpha);
+    if (current.liftVblanks >= 0) {
+        const double height = blend(liftViewHeight(previous), liftViewHeight(current));
+        view.pitch = (view.pitch + view.cabin) - height;
+        view.cabin = height;
+        return view;
+    }
+    if (!faElevZT() || std::abs(view.elevState) == 1) return view;
+    Camera eye = view;
+    rcOffsetEye(eye);
+    const int x = int(std::lround(eye.px * 256)), y = int(std::lround(eye.py * 256));
+    const int type = level.cellType(view.floor, x >> 8, y >> 8);
+    // At the join, height is constant on the landing and varies only on the ramp.
+    // The four floor-switch triggers are simulation events, never run them here.
+    if (type != 0x17 && type != 0x3f && type != 0x47 && type != 0x4f) {
+        // EC1C supplies an integer walking pitch before BAEE subtracts the
+        // stair height. Rounding the sum later shifts walls against the floor.
+        const long basePitch = std::lround(blend(previous.pitch + previous.cabin,
+                                                  current.pitch + current.cabin));
+        if (rcStairCabin(view, type, x & 255, y & 255)) view.pitch = basePitch - view.cabin;
+    }
+    return view;
+}
 
 void rcSpawn(Camera& cam, const Level& lvl) {
     int bx = -1, by = -1;
@@ -12,10 +318,8 @@ void rcSpawn(Camera& cam, const Level& lvl) {
             if (cellIcon(lvl.cellType(cam.floor, x, y)) == 8) { bx = x; by = y; break; }
     if (bx < 0) { bx = 8; by = 20; }                // ⭐ФОЛБЭК ROM 0x1938: индекс 0x288 = x8,y20 (была эвристика «открытая клетка»)
     cam.px = bx + 0.5; cam.py = by + 0.5;
-    // ⭐УГОЛ = 0 (ВОСТОК, +X): ROM 0x1856 clr -$71FC → вектор из LUT 0x8124[0]. Была эвристика
-    // «направление с наибольшей свободой» — НЕфейтфул (после смерти оригинал всегда смотрит на восток).
-    // ⭐June: угол 0 = СЕВЕР (MAME live: -$71F4=0 на споне, вид на мету 24 к северу — findings раунд 5).
-    if (!lvl.transitT.empty()) { cam.dirX = 0; cam.dirY = -1; cam.ang512 = 384; }
+    // Release yaw zero indexes (0,-256) at $8124.
+    if (ztReleaseEffects() || !lvl.transitT.empty()) { cam.dirX = 0; cam.dirY = -1; cam.ang512 = 384; }
     else                       { cam.dirX = 1; cam.dirY = 0;  cam.ang512 = 0; }
     cam.planeX = -cam.dirY * 0.66; cam.planeY = cam.dirX * 0.66;
     cam.angI = -1;                                                                  // fixedmove пере-синхр. из новой позы
@@ -41,6 +345,23 @@ bool rcStairCabin(Camera& c, uint8_t ct, double subX, double subY) {
         case 0x4f: rcStairTrans(c, subY, false); break;     // переход, ось Y, low  (b73e)
         default:   return false;
     }
+    if (ztReleaseEffects()) c.cabin = std::floor(c.cabin);  // ASR.W #2 on the signed slope numerator
+    return true;
+}
+
+// ZT $A3EC / ZTU $A62A. Test the body cell before the camera advances the ride.
+bool rcClampLiftPlayer(Camera& c, const Level& lvl) {
+    if (std::abs(c.cabin) < 24 || !rcElevCabin(lvl.cellType(c.floor, int(c.px), int(c.py)))) return false;
+    auto clamp = [](double v) {
+        const double origin = std::floor(v);
+        return std::clamp(v, origin + 32 / 256., origin + 223 / 256.);
+    };
+    const double x = clamp(c.px), y = clamp(c.py);
+    if (x == c.px && y == c.py) return false;
+    c.px = x; c.py = y;
+    c.pxI = int(std::lround(x * 256)); c.pyI = int(std::lround(y * 256));
+    c.fwdV = c.strafeV = 0;
+    c.fwdVel = c.strafeVel = 0;
     return true;
 }
 
@@ -59,22 +380,34 @@ bool rcUpdateTransitZT(Camera& c, const Level& lvl, bool enteredNewCell) {
         else if (ctElevArea(ct)) { if (c.elevState != 0) c.elevState = (c.elevState < 0 ? -2 : +2); c.cabin = 0.0; } // e7d6
     }
 
+    const bool release = ztReleaseEffects();
+    Camera eye = release ? rcWalkingView(c) : c;
+    if (release) rcOffsetEye(eye);
+    const int eyeX = int(std::lround(eye.px * 256));
+    const int eyeY = int(std::lround(eye.py * 256));
+    const uint8_t eyeType = release ? lvl.cellType(c.floor, eyeX >> 8, eyeY >> 8) : ct;
+    if (release && eyeType >= 0x12 && eyeType <= 0x4f)
+        rcStairCabin(c, eyeType, eyeX & 255, eyeY & 255);
+    if (!release || std::abs(c.elevState) != 1) c.liftVblanks = -1;
+    else c.liftVblanks = c.liftVblanks < 0 ? 0 : c.liftVblanks + vblanksPerTick;
+    const bool updateRide = !release || (eyeType >= 0x12 && rcLiftFrame(c));
+
     // (B) PER-FRAME автомат (b4e4 при ct>=0x12): рампа кабины ±4/кадр + своп этажа на пробое ±0x40.
-    if (c.elevState == +1) {                                    // UP по зданию: floor--
-        if (ctElevDown(ct)) {                                   // b798: доезд к 0 на встречной down-кабине
+    if (updateRide && c.elevState == +1) {                                    // UP по зданию: floor--
+        if (ctElevDown(eyeType)) {                                   // b798: доезд к 0 на встречной down-кабине
             c.cabin -= 4.0 * simDt(); if (c.cabin < 0.0) { c.cabin = 0.0; c.elevState = +2; }
         } else {                                                // b768→b7ec: пробой -0x40 → floor--, cabin→+0x40
             c.cabin -= 4.0 * simDt();
             if (c.cabin < -64.0) { c.cabin = 64.0; if (c.floor > 0) c.floor--; }
         }
-    } else if (c.elevState == -1) {                             // DOWN по зданию: floor++
-        if (ctElevUp(ct)) {                                     // b7da: доезд к 0 на встречной up-кабине
+    } else if (updateRide && c.elevState == -1) {                             // DOWN по зданию: floor++
+        if (ctElevUp(eyeType)) {                                     // b7da: доезд к 0 на встречной up-кабине
             c.cabin += 4.0 * simDt(); if (c.cabin >= 0.0) { c.cabin = 0.0; c.elevState = -2; }
         } else {                                                // b7aa→b862: пробой +0x40 → floor++, cabin→-0x40
             c.cabin += 4.0 * simDt();
             if (c.cabin > 64.0) { c.cabin = -64.0; if (c.floor < 15) c.floor++; }
         }
-    } else {                                                    // не в поездке (0 или ±2)
+    } else if (!release) {
         if (!rcStairCabin(c, ct, subX, subY)) {
             if      (c.cabin > 0.0) { c.cabin -= 4.0 * simDt(); if (c.cabin < 0.0) c.cabin = 0.0; }
             else if (c.cabin < 0.0) { c.cabin += 4.0 * simDt(); if (c.cabin > 0.0) c.cabin = 0.0; }
@@ -82,18 +415,8 @@ bool rcUpdateTransitZT(Camera& c, const Level& lvl, bool enteredNewCell) {
     }
 
     // (C) ЦЕНТРИРОВАНИЕ в кабине (a3ec): при |cabin|>=0x18 суб-позиция клампится в [0x20,0xdf] + гасится скорость.
-    if (rcElevCabin(ct) && (c.cabin >= 24.0 || c.cabin <= -24.0)) {
-        const double LO = 0x20 / 256.0, HI = 0xDF / 256.0;      // 0.125 .. 0.871
-        double fx = c.px - cx, fy = c.py - cy; bool clamped = false;
-        if (fx < LO) { c.px = cx + LO; clamped = true; } else if (fx > HI) { c.px = cx + HI; clamped = true; }
-        if (fy < LO) { c.py = cy + LO; clamped = true; } else if (fy > HI) { c.py = cy + HI; clamped = true; }
-        if (clamped) {
-            c.pxI = (int)std::lround(c.px * 256.0); c.pyI = (int)std::lround(c.py * 256.0);
-            c.fwdV = c.strafeV = c.turnV = 0; c.fwdVel = c.strafeVel = c.turnVel = 0.0;
-        }
-    }
-
-    c.pitch = -c.cabin;                                         // baee: viewPitch -= cabin (транзитно)
+    if (!release && rcClampLiftPlayer(c, lvl)) c.turnV = c.turnVel = 0;
+    c.pitch = release && eyeType < 6 ? 0.0 : -c.cabin;                                         // baee: viewPitch -= cabin (транзитно)
     return false;                                              // ZT НЕ блокирует движение (только центрирует)
 }
 
@@ -231,6 +554,7 @@ static bool rcUpdateTransitJune(Camera& c, const Level& lvl, bool enteredNewCell
 }
 
 bool rcUpdateTransit(Camera& c, const Level& lvl, bool enteredNewCell) {
+    if (!lvl.transitT.empty() || !faElevZT()) c.liftVblanks = -1;
     if (!lvl.transitT.empty()) return rcUpdateTransitJune(c, lvl, enteredNewCell);  // ⭐June: таблица переходов (до ZT-тумблера)
     if (faElevZT()) return rcUpdateTransitZT(c, lvl, enteredNewCell);   // ROM-точный автомат (дефолт)
     int cx = (int)c.px, cy = (int)c.py;
@@ -302,9 +626,100 @@ bool rcUpdateTransit(Camera& c, const Level& lvl, bool enteredNewCell) {
     return false;
 }
 
-// Полный шаг движения с ИНЕРЦИЕЙ (DAB8). Явные намерения ввода (уже разрешённые из раскладки клавиш).
-void rcMovePhysics(Camera& c, const Level& lvl, bool fwd, bool back, bool strafeL, bool strafeR,
-                   bool turnL, bool turnR, bool runMod, bool halveMove, bool noclip) {
+// UpdatePlayerMovement ($DD9E..$E1AE). Test the destination, slide when
+// blocked, then apply clearance in the cell the player actually reached.
+static void moveStairPlayer(Camera& c, const Level& level, int dx, int dy) {
+    auto cellClass = [&](int x, int y) -> int {
+        if (level.cellIndex(c.floor, x, y) < 0) return 1;
+        return COLL_CLASS[level.cellType(c.floor, x, y)];
+    };
+    auto blocked = [&](int stepX, int stepY) -> int {
+        const int x = c.pxI + stepX, y = c.pyI + stepY;
+        const int u = x & 255, v = y & 255;
+        switch (cellClass(x >> 8, y >> 8)) {
+            case 1: return 1;
+            case 2: return u >= v ? 2 : 0;
+            case 3: return u + v >= 255 ? 3 : 0;
+            case 4: return u <= v ? 4 : 0;
+            case 5: return u + v <= 255 ? 5 : 0;
+            default: return 0;
+        }
+    };
+    const int obstacle = blocked(dx, dy);
+    if (obstacle == 1) {
+        if (!blocked(dx, 0)) dy = 0;
+        else if (!blocked(0, dy)) dx = 0;
+        else return;
+    } else if (obstacle) {
+        const int slideY = (dy - dx) >> 1;
+        if (!blocked(-slideY, slideY)) {
+            dx = -slideY;
+            dy = slideY;
+        } else {
+            dx += slideY;
+            dy -= slideY;
+            if (blocked(dx, dy)) return;
+        }
+    }
+    const int x = c.pxI + dx, y = c.pyI + dy;
+    const int cx = x >> 8, cy = y >> 8;
+    int u = x & 255, v = y & 255;
+    const bool east = u >= 128, south = v >= 128;
+    const int nx = cx + (east ? 1 : -1), ny = cy + (south ? 1 : -1);
+    const int wallX = cellClass(nx, cy), wallY = cellClass(cx, ny);
+    if (east && (wallX == 1 || wallX == 4 || wallX == 5)) u = std::min(u, 223);
+    if (!east && (wallX == 1 || wallX == 2 || wallX == 3)) u = std::max(u, 32);
+    if (south && (wallY == 1 || wallY == 2 || wallY == 5)) v = std::min(v, 223);
+    if (!south && (wallY == 1 || wallY == 3 || wallY == 4)) v = std::max(v, 32);
+    if ((u < 32 || u > 223) && (v < 32 || v > 223)) {
+        const int corner = cellClass(nx, ny);
+        const int openCorner = east ? (south ? 3 : 2) : (south ? 4 : 5);
+        if (corner >= 1 && corner <= 5 && corner != openCorner) {
+            u = east ? 223 : 32;
+            v = south ? 223 : 32;
+        }
+    }
+    // A diagonal inside the current cell uses a 45-subunit margin. The
+    // comparison is unsigned byte arithmetic, even at the tip of a triangle.
+    switch (cellClass(cx, cy)) {
+        case 2:
+            if (!east && !south) v = std::max(v, (u + 45) & 255);
+            else if (south) u = std::min(u, (v - 45) & 255);
+            break;
+        case 3:
+            if (!east) v = std::min(v, (211 - u) & 255);
+            else if (!south) u = std::min(u, (211 - v) & 255);
+            break;
+        case 4:
+            if (east && south) v = std::min(v, (u - 45) & 255);
+            else if (!south) u = std::max(u, (v + 45) & 255);
+            break;
+        case 5:
+            if (south) u = std::max(u, (45 - v) & 255);
+            else if (east) v = std::max(v, (45 - u) & 255);
+            break;
+    }
+    c.pxI = cx * 256 + u;
+    c.pyI = cy * 256 + v;
+}
+
+static void moveFixedAxis(int& pos, int delta, int other, bool alongX, const Level& level, int floor) {
+    if (!delta) return;
+    const double probe = (pos + delta) / 256.0 + (delta > 0 ? 0.18 : -0.18), cross = other / 256.0;
+    if (!rcBlockedPt(level, floor, alongX ? probe : cross, alongX ? cross : probe)) pos += delta;
+}
+
+// Modern sticks steer the existing speed. Limit only the increase in stride
+// per tick, using the same dominant axis as the diagonal walking animation.
+static double stickMoveScale(double forward, double side, double targetForward, double targetSide,
+                             double step) {
+    const double speed = std::max(std::abs(forward), std::abs(side));
+    const double target = std::max(std::abs(targetForward), std::abs(targetSide));
+    return target > speed + step ? (speed + step) / target : 1.;
+}
+
+void rcMovePhysics(Camera& c, const Level& lvl, double fwd, double back, double strafeL, double strafeR,
+                   double turnL, double turnR, bool runMod, bool halveMove, bool noclip, PlayerMotion motion) {
     if (faFixedMove() && zAngLUTok()) {
         // ══ ЦЕЛОЧИСЛЕННОЕ ДВИЖЕНИЕ как МД (DAB8): угол/позиция/скорости целые → траектория бит-в-бит ══
         if (c.angI < 0) {                                                       // синхр. из float (спавн/переключение)
@@ -312,28 +727,45 @@ void rcMovePhysics(Camera& c, const Level& lvl, bool fwd, bool back, bool strafe
             c.angI = ((int)std::lround(camDirToAng512(c)) + 128) & 0x1FF;       // порт ang512 (+128 = МД-угол, a0=−Y)
             c.turnV = c.fwdV = c.strafeV = 0;
         }
-        int turnT   = (turnR ? 16 : 0) - (turnL ? 16 : 0);                      // цель поворота ±16 (МД -$7180)
-        int fwdT    = fwd ? (runMod ? 45 : 40) : (back ? (runMod ? -35 : -20) : 0);  // вперёд/назад (-$717c)
-        int strafeT = (strafeL ? 40 : 0) - (strafeR ? 40 : 0);                  // стрейф ±40 (-$7178)
+        int turnT   = int(std::lround((turnR - turnL) * 16));                      // цель поворота ±16 (МД -$7180)
+        // Underground's independent strafe controls (six-button layout).
+        const bool underground = undergroundMovement();
+        const int forward = underground ? (runMod ? 49 : 44) : (runMod ? 45 : 40);
+        const int reverse = underground ? (runMod ? -34 : -24) : (runMod ? -35 : -20);
+        int fwdT = int(std::lround(fwd ? fwd * forward : back * reverse));
+        int strafeT = int(std::lround((strafeL - strafeR) * (underground ? 44 : 40)));
         if (halveMove) { fwdT >>= 1; strafeT >>= 1; }                           // присед/нокдаун ÷2 (asr)
         auto easeMD = [](int vel, int tgt, int accelSh) -> int {                // инерция МД (asr-усечение)
             int sh = (tgt != 0) ? accelSh : 1; int d = tgt - vel;
             if (d > 0) vel -= ((-d) >> sh); else if (d < 0) vel += (d >> sh);
             return vel;
         };
-        c.turnV   = easeMD(c.turnV,   turnT,   3);                              // поворот ÷8
-        c.fwdV    = easeMD(c.fwdV,    fwdT,    4);                              // вперёд  ÷16
-        c.strafeV = easeMD(c.strafeV, strafeT, 4);                              // стрейф  ÷16
+        if (!motion.airborne) {
+            c.turnV = easeMD(c.turnV, turnT, 3);
+            if (motion.stickMove) {
+                const double scale = stickMoveScale(c.fwdV, c.strafeV, fwdT, strafeT, (forward + 1) / 2);
+                c.fwdV = int(std::lround(fwdT * scale));
+                c.strafeV = int(std::lround(strafeT * scale));
+            } else {
+                c.fwdV = easeMD(c.fwdV, fwdT, underground ? 2 : 4);
+                c.strafeV = easeMD(c.strafeV, strafeT, underground ? 2 : 4);
+            }
+        }
+        if (fwdT && strafeT) c.diagonalInput = true;
+        else if (!c.fwdV || !c.strafeV) c.diagonalInput = false;
         c.angI = (c.angI + c.turnV) & 0x1FF;                                     // угол += turnVel, andi #$1ff (целый!)
         int cs = zAngLUT()[c.angI * 2], sn = zAngLUT()[c.angI * 2 + 1];         // cos/sin ×256 (LUT 0x8124)
-        int dx = (cs * c.fwdV) >> 8, dy = (sn * c.fwdV) >> 8;                   // вектор вперёд (>>8 ОТДЕЛЬНО на терм, как МД)
+        // With no forward speed D0 still contains the OR of the old impulse words.
+        const int speed = c.fwdV ? c.fwdV : motion.impulseForward;
+        int dx = ((cs * speed) >> 8) + motion.impulseX;
+        int dy = ((sn * speed) >> 8) + motion.impulseY;
         if (c.strafeV != 0) { dx += (-sn * c.strafeV) >> 8; dy += (cs * c.strafeV) >> 8; }  // + стрейф (−sin,cos)
         if (noclip) { c.pxI += dx; c.pyI += dy; }
-        else {                                                                  // коллизия по осям (порт, r=0.18) на 8.8-позиции
-            int nxI = c.pxI + dx; double ny0 = c.pyI / 256.0;
-            if (dx == 0 || !rcBlockedPt(lvl, c.floor, nxI / 256.0 + (dx > 0 ? 0.18 : -0.18), ny0)) c.pxI = nxI;
-            int nyI = c.pyI + dy; double px0 = c.pxI / 256.0;
-            if (dy == 0 || !rcBlockedPt(lvl, c.floor, px0, nyI / 256.0 + (dy > 0 ? 0.18 : -0.18))) c.pyI = nyI;
+        else if (ztReleaseEffects() && transit::bordersStairs(lvl, c.floor, c.pxI >> 8, c.pyI >> 8)) {
+            if (c.fwdV || c.strafeV || motion.impulseForward) moveStairPlayer(c, lvl, dx, dy);
+        } else {
+            moveFixedAxis(c.pxI, dx, c.pyI, true, lvl, c.floor);
+            moveFixedAxis(c.pyI, dy, c.pxI, false, lvl, c.floor);
         }
         c.px = c.pxI / 256.0; c.py = c.pyI / 256.0;                             // ВЫВЕСТИ float из целого (для рендера/остального)
         c.dirX = cs / 256.0; c.dirY = sn / 256.0;
@@ -344,22 +776,28 @@ void rcMovePhysics(Camera& c, const Level& lvl, bool fwd, bool back, bool strafe
     using namespace ztmove;
     c.angI = -1;                                                                // float-путь: инвалидируем целое (fixedmove пере-синхр.)
     double fwdT = 0.0, strafeT = 0.0, turnT = 0.0;
-    if (strafeL) strafeT += STRAFE;                   // влево (+ = вектор «влево» sx)
-    if (strafeR) strafeT -= STRAFE;
-    if (turnL)   turnT   -= TURN;
-    if (turnR)   turnT   += TURN;
-    if (fwd)  fwdT = runMod ? FWD_RUN : FWD;
-    if (back) fwdT = runMod ? BACK_RUN : BACK;        // назад вдвое медленнее вперёда (40 vs 20)
+    strafeT = (strafeL - strafeR) * STRAFE;
+    turnT = (turnR - turnL) * TURN;
+    if (fwd)  fwdT = fwd * (runMod ? FWD_RUN : FWD);
+    if (back) fwdT = back * (runMod ? BACK_RUN : BACK);        // назад вдвое медленнее вперёда (40 vs 20)
     if (halveMove) { fwdT *= 0.5; strafeT *= 0.5; }   // присед/нокдаун ÷2
     c.turnVel   = ztEase(c.turnVel,   turnT,   1.0 / 8.0);   // поворот: разгон ÷8
-    c.fwdVel    = ztEase(c.fwdVel,    fwdT,    1.0 / 16.0);  // вперёд:  разгон ÷16
-    c.strafeVel = ztEase(c.strafeVel, strafeT, 1.0 / 16.0);  // стрейф:  разгон ÷16
+    if (motion.stickMove) {
+        if (!motion.airborne) {
+            const double scale = stickMoveScale(c.fwdVel, c.strafeVel, fwdT, strafeT, (runMod ? FWD_RUN : FWD) / 2);
+            c.fwdVel = fwdT * scale;
+            c.strafeVel = strafeT * scale;
+        }
+    } else {
+        c.fwdVel    = ztEase(c.fwdVel,    fwdT,    1.0 / 16.0);  // вперёд:  разгон ÷16
+        c.strafeVel = ztEase(c.strafeVel, strafeT, 1.0 / 16.0);  // стрейф:  разгон ÷16
+    }
     if (c.turnVel != 0.0) {
         if (faAngle512()) camSetAngleU(c, c.ang512 + c.turnVel * (512.0 / PI2));  // квант. 512 шагов (ROM)
         else { rcRotate(c, c.turnVel); c.ang512 = camDirToAng512(c); }           // непрерывно (+ синхр. аккумулятор)
     }
     const double sx = c.dirY, sy = -c.dirX;                  // единичный вектор «ВЛЕВО»
-    double dx = c.dirX * c.fwdVel + sx * c.strafeVel;
-    double dy = c.dirY * c.fwdVel + sy * c.strafeVel;
+    double dx = c.dirX * c.fwdVel + sx * c.strafeVel + motion.impulseX / 256.0;
+    double dy = c.dirY * c.fwdVel + sy * c.strafeVel + motion.impulseY / 256.0;
     if (dx != 0.0 || dy != 0.0) rcMove(c, lvl, dx, dy, noclip);
 }

@@ -13,6 +13,7 @@
 #include "cells.hpp"
 #include "gamedata.hpp"
 #include "raycaster.hpp"          // worldFx, Camera, cellBlocks
+#include "zt_random.hpp"
 #include "sound.hpp"              // snd::ev — звук взрыва
 #include <vector>
 #include <unordered_set>
@@ -22,7 +23,7 @@
 // Тип поведения (+0x12 think в ZT). Эффекты + враги в одном пуле.
 enum ActorThink {
     AT_FREE = 0,
-    AT_BULLET,        // летящий снаряд (ракета/граната/мина) → взрыв о стену
+    AT_BULLET,        // ракета; state=1 выбирает быстрый подрыв у стрелка ($13E42)
     AT_EXPLOSION,     // взрыв ракеты/гранаты (на месте, гаснет)
     AT_SPARK,         // искра стрелкового импакта (мелко, коротко)
     AT_FLAME,         // частица пламени огнемёта (летит, гаснет)
@@ -48,6 +49,7 @@ struct Actor {
     int     state = 0;         //                     +0x34
     int     timer = 0;         // возраст/таймер/фитиль +0x1f / $34
     int     hp = 0;            // здоровье (враги)
+    int     meleeDamageRemainder = 0; // Rev A health units below one port HP (100 ROM units)
     int     hitT = 0;          // СТАГГЕР/отлёт от удара (кадры): скользит по vx/vy, не атакует (ZT state=2)
     int     fireCd = 0;        // кулдаун стрельбы врага (timer занят под фазу-таймер ИИ)
     int     fireAnimT = 0;     // таймер анимации стрельбы/удара врага (показывает fire-аним ~кадров)
@@ -64,25 +66,26 @@ struct Actor {
     uint8_t juneFlags = 0;     // BZT June +0x50: роль RedRobo / переключатель траектории остальных
     uint8_t juneLead = 0;      // BZT June +0x51: коэффициент упреждения Man/RedMan
     uint16_t juneAngle = 0;    // BZT June +0x54: постоянный угол орбиты Purple
+    bool    juneNichePair = false; // пара из ниши 13C06: сохранить диагональную цель 3C/3E первого think
     uint8_t juneHitState = 0;  // BZT June state 2/5/6: обычный / flamethrower / rocket stagger
     int     juneHitTimer = 0;  // фиксированное окно special-stagger
     uint8_t juneCorpsePose = 0;// 0=death, 1=последний кадр stagger A, 2=stagger B
     uint8_t tile = 0;          // тайл объект-банка   +0x3e
     uint8_t srcType = 0;       // исходный celltype врага
-    int     drop = -1;         // ТРУП: оброненное оружие (id 1..14), подбирается при шаге на труп; −1 = нет
+    int     drop = -1;         // ТРУП: оброненное оружие (id 1..14), −1 = нет, −2 = выбор при подборе у Sentry
     bool    burned = false;    // обгорел в огне → труп «сожжённый» (тёмный/обугленный)
     int      gunBurst = 0;     // ОЧЕРЕДЬ выстрела hitscan-человека: 0x68+0x97 ×3, интервал ~120мс (MAME: 0.1-0.15с). По ВРЕМЕНИ — think идёт на переменном FPS (по умолч. 15!)
     uint32_t gunBurstNext = 0; // SDL_GetTicks() времени следующего залпа
+    // Render-only history. Allocation resets it, even when a slot is reused in the same tick.
+    struct { double x = 0, y = 0, z = 0; int floor = -1, think = AT_FREE; } beforeMove;
 };
 
 // ── ПУЛ (ZT: 64 слота). ФИКСИРОВАННЫЙ размер (без push_back!) — спавн во время think не должен
 // реаллоцировать вектор и инвалидировать итераторы (взрыв гранаты спавнит актёров прямо в цикле). ──
+// Intentionally larger than the ROM. Dormant markers never occupy these slots.
 static const int MAX_ACTORS = 256;
 inline std::vector<Actor>& actors() { static std::vector<Actor> v(MAX_ACTORS); return v; }
-// ⭐СТАТИК-МИР вне пула (ROM: дальние трупы и карта-огни = ГРИД-КЛЕТКИ, не актёры): эвиктированные
-// трупы (ROM 14454: труп-celltype +0x47 = 0x2C/0x6C-0x74 штампуется в пустую клетку 3×3, актёр free;
-// клетка рендерится статичным биллбордом 944E и ПЕРСИСТЕНТНА — трупы при уходе с этажа НЕ стираются)
-// и вечные огни 0x18 (в ROM — грид-декор). Обновляется минимально (мерцание), рисуется вместе с пулом.
+// Map fires and legacy corpses. ZT/ZTU now write distant corpses to the map.
 inline std::vector<Actor>& staticActors() { static std::vector<Actor> v; return v; }
 inline void clearActors() { for (auto& a : actors()) a.active = false; staticActors().clear(); worldFx().clear(); }
 // alloc по ROM 13466: пул полон → NULL, спавн ПРОВАЛИВАЕТСЯ. НИКОГДА не затираем занятый слот
@@ -113,65 +116,32 @@ struct PlayerState {
                                     //   пока >0 (HP НЕ падает), −10% за попадание; кончилась → урон в HP. (юзер: «по процентам, −10%/хит»)
     bool   fireImmune = false;       // огнезащ. костюм — иммунитет к огню (ставит main)
     bool   godmode = false;          // чит
+    bool   lowHealthWarning = false, criticalHealthWarning = false;
     bool   dead = false;             // hp дошёл до 0 в этом кадре (main обрабатывает респаун)
     double knockVx = 0, knockVy = 0; // ОТСКОК от источника урона (d800: вектор от источника, затухает)
     int    knockTimer = 0;           // НОКДАУН (сильный удар): кадры «лежания» (ZT -0x71dc=0x14=20)
-    double knockPitch = 0;           // питч взгляда при нокдауне → в пол (ZT -0x71e4=-0x10), плавно ±/кадр
+    double knockPitch = 0;           // дополнительная высота в прототипах. ZT и ZTU используют crouchY
     // ПРЫЖОК (вверх+A) / ПРИСЕД (вниз+A): питч = ВЕРТИКАЛЬНОЕ положение камеры (ZT -0x71e6, НЕ наклон).
     double jumpVel = 0, jumpY = 0;   // прыжок: импульс +9, гравитация −2/кадр (ZT -0x71e0→-0x71e6), парабола вверх
     double crouchY = 0;              // присед: питч едет вниз (−16) пока держишь, как ZT (-0x71e4)
     int    lastCellKey = -1;         // клетка игрока в прошлом кадре (ZT -0x71ea): step-on-хазарды (огонь) срабатывают при СМЕНЕ клетки
 };
 inline PlayerState& player() { static PlayerState p; return p; }
+inline int ztHudHealth(int hp) { return std::clamp(hp - 1, 0, 99); }
 inline void resetPlayerHP() { PlayerState& p = player(); p.hp = p.maxHp; p.flashCram = 0; p.dead = false;
+    p.lowHealthWarning = p.criticalHealthWarning = false;
     p.knockVx = p.knockVy = 0; p.knockTimer = 0; p.knockPitch = 0; p.jumpVel = p.jumpY = 0; p.crouchY = 0; p.lastCellKey = -1; }
 inline int& playerFighter();   // fwd (тело ниже) — боец U-RON для перка урона в damagePlayer
-// Урон игроку (как d800): броня + вспышка палитры + ОТСКОК от источника (sx,sy) + смерть.
-// ⭐БЕЗ i-frames (VERIFIED 2026-07-22): ROM d800 гейтится ТОЛЬКО -$721e = СЧЁТЧИК СМЕРТИ (174a: ++ до 0x1E
-// при гибели; «мёртвый не получает урон») — НЕ инвулн! Стан -$71e0 (d900[idx][0], сильные удары) блокирует
-// лишь ПОВТОРНЫЙ нокбэк/питч-кик (d88e), урон проходит КАЖДЫЙ раз. Темп урона задают пер-вражьи кулдауны
-// (Imp окно/Hydaca $41=10/Dog отступ), а контакт Revenant (2 HP/тик) бьёт каждый тик — потому в оригинале
-// набегание на мили-врагов убивает быстро (фидбэк юзера). Порт-iframe=20 был отсебятиной.
-// godmode = ЗАМОРОЗКА HP: удар ОБРАБАТЫВАЕТСЯ (вспышка/отскок), но HP не уменьшается.
-inline void damagePlayer(int dmg, double px, double py, double sx, double sy) {
-    PlayerState& p = player();
-    if (p.hp <= 0 || dmg <= 0) return;               // ROM d800: tst -$721e (смерть), не инвулн
-    // ⭐СТОЙКА модифицирует СЫРОЕ X ДО таблицы урона/нокбэка (ZT d800 @d80e, до d834). dmg = 16−(X>>6) → X ≈ (16−dmg)<<6.
-    //   ПРЫЖОК (jumpY>0, d816 X×0.75) → X МЕНЬШЕ → урон И НОКБЭК БОЛЬШЕ (в воздухе рискованнее). ПРИСЕД (crouchY<0, d820 X×1.5)
-    //   → X БОЛЬШЕ → урон+нокбэк МЕНЬШЕ, при X≥0x400 — УВОРОТ без урона (d82a RTS). ⚠ Прежняя правка «стойка на УРОН ×0.75/×1.5»
-    //   имела ОБРАТНОЕ направление (память неверно прочла d816: `d1-=d1/4` = X×0.75, а не «урон ×0.75»). X реконструирован из
-    //   dmg (низкие 6 бит теряются → порог уворота приближён; для пиксель-точного присед-уворота нужно передавать сырое X).
-    int X = (16 - dmg) << 6;
-    double stance = p.jumpY + p.crouchY;
-    if      (stance > 0.0) X -= X / 4;       // ПРЫЖОК: X×0.75 (d816)
-    else if (stance < 0.0) X += X / 2;       // ПРИСЕД: X×1.5 (d820)
-    if (X >= 0x400) return;                  // d82a: X≥0x400 → УВОРОТ (присед уводит от слабых атак; без урона/нокбэка)
-    int idx = X >> 6; if (idx < 0) idx = 0; if (idx > 15) idx = 15;   // индекс таблицы = X_стойка >> 6
-    int hpDmg = 16 - idx;                    // урон после стойки (d840: 16 − X_стойка>>6)
-    int fg = playerFighter();
-    if      (fg == 3) hpDmg -= hpDmg / 4;    // боец3 перк: урон ×0.75 (d84e)
-    else if (fg == 4) hpDmg >>= 1;           // боец4: урон ×0.5 (d85c)
-    if (hpDmg < 0) hpDmg = 0;
-    // БРОНЯ поглощает удар ЦЕЛИКОМ (HP не падает), −10% за попадание; кончилась → урон идёт в HP (юзер verif.).
-    bool absorbed = false;
-    if (!p.godmode && p.armor > 0) { p.armor -= 10; if (p.armor < 0) p.armor = 0; absorbed = true; }
-    if (!p.godmode && !absorbed) { p.hp -= hpDmg; if (p.hp < 0) p.hp = 0; }   // god: HP заморожен; броня: HP не трогаем
-    // ⭐БАГ-ФИКС: с жилетом ветка красной вспышки -$6f8e ПРОПУСКАЕТСЯ (ZT d876 bpl d88e) — фон НЕ краснеет, пока броня держит.
-    // ⭐ВСПЫШКА (ROM d87c): $FF1072 = max(текущее, 15 − X_стойка>>7) ∈ 8..15 — КРАСНОЕ CRAM-слово (R=4..7) для
-    // слота 63 (чёрный фон кокпита); сильный удар (idx мал) → ярче. Затухание −1/VBlank в main (как 0xB12).
-    if (!absorbed) { int fv = 15 - idx / 2; if (fv > p.flashCram) p.flashCram = fv; }
-    // ⭐НОКБЭК (d800 @D89E, ТАБЛИЦА @0xD900): сила = |force[idx]|/256 кл/тик, idx = X_стойка>>6 → ВАРЬИРУЕТСЯ ПО СТОЙКЕ (юзер:
-    //   «в игре вариабельно»): Hydaca стоя idx10=81 / прыжок idx8=100 (сильнее) / присед — слабее/уворот. Затухание ×¾/кадр (dd46). Вектор ОТ источника.
-    static const int KNOCK_FORCE[16] = {136,135,133,130,126,121,115,108,100,91,81,70,58,45,31,16};  // |force| из D900[idx]+$2
-    double dx = px - sx, dy = py - sy, d = std::hypot(dx, dy);   // отскок ОТ источника
-    if (d > 0.01) { double k = KNOCK_FORCE[idx] / 256.0; p.knockVx = dx / d * k; p.knockVy = dy / d * k; }
-    if (idx <= 2) p.knockTimer = 20;         // НОКДАУН (питч в пол) при stun≥7 (D900 idx≤2 = сильнейшие: взрывы; ZT d8d2)
-    if (p.hp == 0) p.dead = true;
-}
+PlayerMotion advanceZtPlayerPose(bool crouch, bool dying);
+int playerDistance(double px, double py, double sx, double sy);
+void damagePlayerAtDistance(int distance, double stance, double px, double py, double sx, double sy);
+void damagePlayer(int dmg, double px, double py, double sx, double sy);
 inline void healPlayer(int amt) { PlayerState& p = player(); p.hp += amt; if (p.hp > p.maxHp) p.hp = p.maxHp; }
 
 // ── ЭФФЕКТ-параметры ──
-static const int A_EXPL_FRAMES  = 8;
+// DrawExplosion ($0141E2): each phase scales the same fireball tile.
+static constexpr uint8_t A_EXPL_SCALE_SHIFTS[] = {1, 0, 1, 2, 3, 4};
+static constexpr int A_DEATH_FRAMES = 8;
 static const int A_SPARK_FRAMES = 6;     // искра стрелкового: 3 кадра анимации 63→64→65 (по 2 тика)
 static const int A_FIRE_LIFE    = 16;    // наземный огонь живёт 16 тиков ($1e 0→0x10, дизасм think 0x1423a) + сжимается с возрастом
 static const uint8_t A_EXPL_TILE  = 1;   // огненный шар (взрыв ракеты/гранаты)
@@ -180,12 +150,8 @@ static const uint8_t A_SPARK_SEQ[3] = {63, 64, 65};  // искра пули: в�
 static const uint8_t A_FIRE_TILE  = 0;   // пламя/огонь (объект-банк 0)
 
 // ── СПАВН эффектов ──
-inline void spawnBullet(double x, double y, int f, double dx, double dy, double sp, uint8_t tile, int life, int weaponId = -1) {
-    Actor& a = allocActor(); a.think = AT_BULLET; a.x = x; a.y = y; a.vx = dx * sp * simDt(); a.vy = dy * sp * simDt();
-    a.floor = f; a.tile = tile; a.timer = life; a.weaponId = weaponId;
-}
-inline uint32_t enemyRng();  // fwd-декл (тело ниже) — для разброса частиц огнемёта
-// ⭐ОГНЕМЁТ (ZT draw 0x1282e + think 0x142c6): КАЖДЫЙ кадр спавнит частицу-пламя. Velocity = view-dir/4 (0.25 кл/кадр)
+uint32_t enemyRng();
+// Legacy flame effects for non-Rev A builds. Velocity = view-dir/4 (0.25 кл/кадр)
 // + СЛУЧАЙНЫЙ разброс ±0x10 units (±0.0625 кл) по каждой оси (RNG a5c) = «дрожащая струя». z на уровне глаз,
 // z-vel −2 units → всплывает, гравитация +1/кадр опускает. Тайл = 1 (объект-банк, ZT draw 14150, как ракета).
 // Частица САМА жжёт врагов в ≤1 клетке (не отдельный трейл). Спрайты стены НЕ поджигает.
@@ -249,20 +215,15 @@ inline void spawnGrenadeAimed(double x, double y, int f, double vx, double vy, i
 inline void spawnSparkA(double x, double y, int f) {
     Actor& a = allocActor(); a.think = AT_SPARK; a.x = x; a.y = y; a.floor = f; a.tile = A_SPARK_SEQ[0];
 }
-inline Actor& spawnExplosionA(double x, double y, int f, double z = 0.5) {  // z = визуальная высота (0 пол, 0.5 ур.глаз)
-    Actor& a = allocActor(); a.think = AT_EXPLOSION; a.x = x; a.y = y; a.floor = f; a.tile = A_EXPL_TILE; a.z = z;
-    return a;
-}
-inline void spawnDeath(double x, double y, int f) {
-    Actor& a = allocActor(); a.think = AT_DEATH; a.x = x; a.y = y; a.floor = f; a.tile = A_EXPL_TILE;
-}
-// ── КРОВЬ (ZT spawn 0x157ca → think 0x158cc) ──────────────────────────────────────────────────────
+// ── КРОВЬ / ОСКОЛКИ ПОПАДАНИЯ ─────────────────────────────────────────────────────────────────────
 // При попадании во врага ZT разбрасывает частицы крови (d0=0x400 → 4 шт/вызов; на убойный хит — ×2 = 8).
 // Каждая: позиция врага, скорость = направление удара + RND-разброс (±0x40 в 8.8 = ±0.25 кл/кадр),
 // z-смещение $24 (RND −8..+7), z-скорость $2e (RND −9..+6), гравитация −2/кадр, гориз.-трение ×0.75/кадр.
 // Граф.: тайл 61 (0x1163be) в лёте, тайл 62 (0x1165be) пятно о стену/пол. ZT держит ≤16 частиц (-$700a==0x10).
-static const uint8_t A_BLOOD_FLY  = 61;   // 0x10E9BE + 61·0x200 = 0x1163BE — летящая капля (спрей)
-static const uint8_t A_BLOOD_SPLAT = 62;  // 0x10E9BE + 62·0x200 = 0x1165BE — пятно-клякса (стена/пол)
+// ZT: 0x10E9BE + tile·0x200. June: те же номера в items_imgs текущего эпизода
+// ($546A+0x7A00/$7C00, 1816A/1838A), поэтому общий рендер берёт верную палитру и графику.
+static const uint8_t A_BLOOD_FLY  = 61;
+static const uint8_t A_BLOOD_SPLAT = 62;
 inline double bloodRnd() { static uint32_t s = 0x2468ace1u; s = s * 1664525u + 1013904223u; return ((int)((s >> 16) & 0xFF) - 128) / 128.0; }   // −1..~+1
 // Число частиц крови по ROM-урону d0 (ZT 0x157ca: d7=((d0−0x338)>>6)+1; отсечка d7<0 или d7>4 → 0 частиц;
 // затем dbra d7 крутит цикл d7+1 раз). Итог 1..5 частиц за вызов на урон ≥~0x2F8.
@@ -304,6 +265,27 @@ inline void spawnBlood(double x, double y, int f, double dirX, double dirY, int 
         a.variant = (bloodRnd() > 0.0) ? 1 : 0;              // ⭐ГОРИЗ.ФЛИП спрайта (ZT draw 15a2c/15a68/15a9e: $3e&1 → eda0 -$6f78) — разнообразие per-частица
     }
 }
+// June hHit 14430 безусловно вызывает 1816A: до восьми осколков на КАЖДОЕ
+// принятое попадание (общий предел пула эффектов — 16). Это не ZT-условная
+// кровь на смертельном ударе: в June используются эпизодные тайлы 61/62.
+inline void spawnJuneHitGibs(double x, double y, int f, double dirX, double dirY) {
+    if (!faBlood()) return;
+    int live = 0;
+    for (const auto& a : actors()) if (a.active && a.think == AT_BLOOD) ++live;
+    double dl = std::hypot(dirX, dirY);
+    if (dl > 0.01) { dirX /= dl; dirY /= dl; } else { dirX = dirY = 0; }
+    for (int i = 0; i < 8 && live < 16; ++i, ++live) {
+        Actor& a = allocActor(); a.think = AT_BLOOD; a.x = x; a.y = y; a.floor = f;
+        a.state = 0; a.timer = 0; a.frameT = 0; a.tile = A_BLOOD_FLY;
+        // 1816A: d3/d4 + rnd[-0x40,0x3f], высота rnd[-8,7],
+        // вертикальная скорость rnd[-9,6]. Масштаб совпадает с 8.8 полями актёра.
+        a.vx = dirX * 1.0 + bloodRnd() * 0.25;
+        a.vy = dirY * 1.0 + bloodRnd() * 0.25;
+        a.z  = 0.5 + bloodRnd() * 0.12;
+        a.vz = bloodRnd() * 0.12 - 0.02;
+        a.variant = bloodRnd() > 0.0 ? 1 : 0;
+    }
+}
 // ОРУЖИЕ, КОТОРОЕ РОНЯЕТ ВРАГ при смерти (ZT: «бывшие люди» — солдаты — роняют свой ствол, инопланетяне нет).
 // ДРОП ОРУЖИЯ С ТРУПА — выверено по corpse-think дизасм (drop = object-cmd 0x13 → пикап-объект в 0x1c03a;
 // 0x11084 = ЗАГРУЗКА СПРАЙТА пикапа в VRAM, НЕ «дать игроку» — прежняя трактовка была ошибочной):
@@ -312,7 +294,8 @@ inline void spawnBlood(double x, double y, int f, double dirX, double dirY, int 
 //   • FH-Sergeant 0x29 (think 0x1b078→морф 0x1b51a→draw 0x19eca) = как FH-SF: RNG laser/grenade;
 //   • Revenant 0x66 (0x1af44, state $b) = ВСЕГДА laser(10);
 //   • Imp/Hydaca/Dog/боссы — БЕЗ дропа (death только штампует труп cmd 0x12).
-// Возврат: id оружия 1..14, или −2 = «RNG laser/grenade», или −1 = нет дропа. Пикап ВИДИМ на полу у трупа.
+// Возврат: id оружия 1..14, или −2 = «RNG laser/grenade», или −1 = нет дропа.
+inline constexpr int randomSoldierDrop = -2;
 inline int enemyWeaponDrop(uint8_t ct) {
     if (juneEnemies()) {
         if (ct == 0x29) return 8;                                  // RedRobo corpse handler: item 8
@@ -322,8 +305,8 @@ inline int enemyWeaponDrop(uint8_t ct) {
     switch (ct) {
         case 0x2A: return 8;    // Former Human → ПИСТОЛЕТ (всегда)
         case 0x66: return 10;   // Revenant → LASER AIMED GUN (всегда)
-        case 0x29: return -2;   // FH-Sergeant → RNG бит4: laser(10) / grenade(7)
-        case 0x69: return -2;   // FH-SF → RNG бит4: laser(10) / grenade(7)
+        case 0x29: return randomSoldierDrop;   // FH-Sergeant → RNG бит4: laser(10) / grenade(7)
+        case 0x69: return randomSoldierDrop;   // FH-SF → RNG бит4: laser(10) / grenade(7)
         default:   return -1;   // Imp/Hydaca/Dog/боссы — без дропа
     }
 }
@@ -333,20 +316,13 @@ inline int enemyWeaponDrop(uint8_t ct) {
 // (напольный объект-спавн cmd 0x13→1c03a = ТОЛЬКО 2P-link, ветка a3≠игрок @18774). Подбор — НАСТУПАНИЕМ:
 // каждый кадр труп меряет дистанцию до игрока, при <0x60 (≈0.375 кл) и есть место → оружие в инвентарь +
 // «COLLECTED» (jsr 11084); полный инвентарь (187a0=rts) → оружие ОСТАЁТСЯ в трупе (не теряется). См. corpsePickup.
-inline void spawnCorpse(double x, double y, int f, uint8_t ct, double kvx = 0, double kvy = 0, uint8_t variant = 0,
-                        int drop = -1, bool burned = false, uint8_t junePose = 0) {
-    Actor& a = allocActor(); a.think = AT_CORPSE; a.x = x; a.y = y; a.floor = f; a.srcType = ct; a.variant = variant;
-    a.vx = kvx; a.vy = kvy; a.timer = 14;   // труп отлетает от смертельного удара и скользит ~14 кадров (трейс: 0.25-0.4 кл/кадр, затух.)
-    a.drop = drop; a.burned = burned; a.juneCorpsePose = junePose; // сожжён огнём → обугленный труп
-    a.frameT = 0; a.state = 0;              // June corpse: CB=d2 1; after a hit CC=d2 2
-    snd::playSfx(juneEnemies() ? 0x2d : snd::enemyDeathSfx(ct)); // BZT все пять death-функций играют 0x2D
-}
+void turnIntoCorpse(Actor& enemy, int drop, uint8_t junePose = 0);
 // Подбор оброненного оружия при шаге на труп: ищет труп под игроком с drop≥0, возвращает id (и снимает drop). cb добавляет в инвентарь.
 template <typename AddFn>
 inline void corpsePickup(const Camera& cam, AddFn add) {
     for (int pass = 0; pass < 2; ++pass)                 // трупы: свежие в пуле + эвиктированные в статик-мире
       for (auto& a : (pass ? staticActors() : actors())) {
-        if (!a.active || a.think != AT_CORPSE || a.drop < 0 || a.floor != cam.floor) continue;
+        if (!a.active || a.think != AT_CORPSE || (a.drop < 0 && a.drop != randomSoldierDrop) || a.floor != cam.floor) continue;
         if (std::hypot(cam.px - a.x, cam.py - a.y) < 0.375) { if (add(a.drop)) a.drop = -1; }  // ROM 0x60/256≈0.375 кл (18714 cmpi #$60); взял → снять
     }
 }
@@ -354,7 +330,14 @@ inline void corpsePickup(const Camera& cam, AddFn add) {
 // ── ДАННЫЕ ВРАГОВ (из objdef @0xAB0C, отчёт по дизасму) ─────────────────────────────────────────
 // HP +0x12 (÷100 для играбельного масштаба): Sgt/FH/Revenant/dog 400→4, Imp 800→8, Hydaca 200→2,
 // FH-SF 600→6, боссы 3000/8000/6000 → 30/80/60. (Враги-celltype: 0x29-0x2B, 0x65-0x6B.)
+// Both German soldier definitions use Sentry callbacks and markers. Only
+// the original $2A marker starts with 400 HP instead of the Sentry's 600.
+inline uint8_t enemySpawnType(uint8_t marker) {
+    return germanEnemies() && (marker == 0x29 || marker == 0x2a) ? 0x69 : marker;
+}
+
 inline int enemyHp(uint8_t ct) {
+    if (germanEnemies() && ct == 0x29) return 6;
     // ⭐June [VERIFIED 92DC: HP актёра = деф+0x12 = 600, GrenMan 1200; шкала порта = /100 как ZT]
     if (juneEnemies()) return (ct == 0x08) ? 12 : 6;
     switch (ct) {
@@ -381,7 +364,7 @@ inline bool enemyBoss(uint8_t ct)  { return ct == 0x67 || ct == 0x6A || ct == 0x
 //  EC_MELEE       Imp 0x2B          — aim±0.5кл без упреждения, контакт <0.39кл, урон 12 (0x1887a)
 //  EC_HOPPER      Hydaca 0x65       — прыгает (z-дуга), контакт <0.39кл урон 5, кулдаун (0x14c2a)
 //  EC_DOG         Dog 0x68          — патруль→погоня(живой трек)→прыжок, контакт урон 6 + откид (0x19540)
-//  EC_BOSS_PROJ   Boss1 0x67        — медленный, САМОНАВОДЯЩИЙСЯ снаряд урон 9 (0x19060→0x15f6e)
+//  EC_BOSS_PROJ   Boss1 0x67        — медленный, прямой снаряд, урон 9 (0x19060→0x15f6e)
 //  EC_BOSS_MELEE  Boss2 0x6B/Boss3 0x6A — быстрый чардж, ближний урон 9 (Boss3 close 12, enrage+revive)
 enum EClass { EC_RANGED, EC_RANGED_FAST, EC_GRENADIER, EC_MELEE, EC_HOPPER, EC_DOG, EC_BOSS_PROJ, EC_BOSS_MELEE };
 inline EClass enemyClass(uint8_t ct) {
@@ -407,23 +390,8 @@ inline int zdamage(double distCells) {
 // 0 = Ishii MARKSMAN (усилен. handgun). Меняется на брифинге (§9.5) — пока дефолт 0, ставится --fighter/консолью.
 inline int& playerFighter() { static int f = 0; return f; }
 
-// УРОН ОРУЖИЯ ИГРОКА врагу (ZT 187c8): HP−=(0x400−X), где X — дист-функция ствола (д7c0 дистанция). HP/урон в порте
-// оба /100 → соотношение сохранено. ⭐ПЕРКИ БОЙЦА (verified 12eac/1303c/130de): фолофф X÷2 → дальнобойнее+сильнее:
-//   handgun X=du²/512 (боец0/2 ÷2), laser X=du²/512, shotgun X=du (боец0 ÷2), pulse X=du/2 (боец0 ÷2), fire-ext X=0x3e8@<1.17кл.
-inline int playerWeaponRawDamage(int id, double distCells) {
-    double du = distCells * 256.0, X;
-    int fg = playerFighter();
-    switch (id) {
-        case 8:  X = du * du / 512.0; if (fg == 0 || fg == 2) X *= 0.5; break;   // HANDGUN (боец0/2 фолофф÷2)
-        case 10: X = du * du / 512.0; break;                                     // LASER GUN
-        case 12: X = du;              if (fg == 0)            X *= 0.5; break;    // SHOTGUN (боец0 ÷2)
-        case 14: X = du * 0.5;        if (fg == 0)            X *= 0.5; break;    // PULSE LASER (боец0 ÷2)
-        case 4:  if (distCells > 1.17) return 0; X = 1000.0; break;              // FIRE EXT — фикс 0x3e8, дальность <0x12c
-        default: X = du; break;                                                  // прочий hitscan ≈ shotgun
-    }
-    if (X >= 1024.0) return 0;                           // вне дальности (X ≥ 0x400)
-    return (int)(1024.0 - X);
-}
+bool isZtHitscan(int id);
+int playerWeaponRawDamage(int id, double distCells, bool sustained = false);
 inline bool enemyLOS(const Level& lvl, int floor, double ex, double ey, double px, double py);  // fwd-декл (тело ниже)
 // ⭐КОНУС-АВТОНАВЕДЕНИЕ (ZT 0x167b0, verified): БЛИЖАЙШИЙ живой враг на этаже в конусе оружия. По дизасму:
 //   fwd = rel·dir (проекция на взгляд), scale = 64/fwd, lat = rel⊥dir; попадание если 64·|lat|/fwd ≤ scale/8 + d1.
@@ -457,11 +425,13 @@ inline int actorStanceBits(const Actor& a, double px, double py) {
     return 0xc8;                                           // обычный враг (objdef 0xdc) → все стойки
 }
 inline int coneTargetEnemy(const Level& lvl, int floor, double px, double py, double dirX, double dirY,
-                           int d1, int minScale = 0) {
+                           int d1, int minScale = 0, int aimYaw = 0, int projectedMask = 0) {
     // БИТ-ТОЧНО как ZT 167b0 (integer 68k-ops): позиции ×256 (units), cos/sin амплитуда 256.
     long cs = std::lround(dirX * 256.0), sn = std::lround(dirY * 256.0);
     int best = -1, bestScale = minScale;                 // ZT держит МАКС scale (ближайшую цель)
-    const int mask = playerStanceMask();                 // стойка игрока → какие актёры поражаемы
+    // The Rev A projected trace supplies the pitch mask and center-column
+    // wall scale together. It performs no second LOS test to each candidate.
+    const int mask = projectedMask ? projectedMask : playerStanceMask();
     auto& A = actors();
     for (int i = 0; i < (int)A.size(); ++i) {
         const Actor& a = A[i];
@@ -479,8 +449,8 @@ inline int coneTargetEnemy(const Level& lvl, int floor, double px, double py, do
         long ldot = dy * cs - dx * sn;                   // боковой dot
         int d6 = (int)(ldot / d4); if (d6 < 0) d6 = -d6; // |lateral/d4| (усечение как divs)
         int tol = (scale >> 3) + d1;                     // допуск = scale/8 + конус оружия
-        if (d6 > tol) continue;                          // вне конуса
-        if (!enemyLOS(lvl, floor, a.x, a.y, px, py)) continue;  // ZT ищет по ВИДИМЫМ → не бить сквозь стены
+        if (static_cast<unsigned>(d6 - aimYaw) > static_cast<unsigned>(tol)) continue;
+        if (!projectedMask && !enemyLOS(lvl, floor, a.x, a.y, px, py)) continue;
         best = i; bestScale = scale;
     }
     return best;
@@ -528,39 +498,12 @@ inline int aimWallScale(const Level& lvl, int floor, double px, double py, doubl
     }
     return 0;
 }
-inline int playerWeaponDamage(int id, double distCells) {
-    int raw = playerWeaponRawDamage(id, distCells);
-    if (raw <= 0) return 0;                              // вне дальности
-    int dmg = raw / 100;                                 // HP врага = ROM/100
-    return dmg < 1 ? 1 : dmg;
-}
-// Параметры движения врага. ВЕРИФ. ПО ДИЗАСМУ: think вызывается КАЖДЫЙ кадр (планировщик 0x1327a: subq.b #1,$1f;
-// bpl skip; think очищает $1f=0 → −1<0 каждый кадр), а move 0x145aa применяет ПОЛНУЮ скорость каждый think →
-// per-frame: gain=1/2^shift, vmax=clampUnits/256 (БЕЗ деления на 7 — это была ошибка, враги были ×7 медленнее).
-// РЕГУЛИРУЕМЫЙ множитель скорости врагов. ⭐2026-07-21: ROM-фактор «ход 3/4» (145aa: pos += vel − vel>>2)
-// теперь ТОЧНЫЙ — ROM_WALK34 ниже; enemySpeedScale = чисто пользовательская ручка, дефолт 1.0.
-// Прежний дефолт 0.8 был ПРИБЛИЖЕНИЕМ хода 3/4 — main мигрирует сохранённые 0.8 → 1.0 (иначе двойное замедление).
+// User multiplier for enemy speed caps. Simulation timing is independent of it.
 inline double& enemySpeedScale() { static double v = 1.0; return v; }
-inline constexpr double ROM_WALK34 = 0.75;   // ZT 145aa: реальное смещение = vel·(1−1/4)
 // ⭐МАСШТАБ ТИК-ДЛИТЕЛЬНОСТИ (enemyTimerScale в tuning.hpp): оборачивай КАЖДЫЙ тик-таймер врага `ticks(N)`.
 inline int ticks(double n) {   // тик-длительность в КАДРАХ: ROM-тики / simDt (fps-инвариантно) × ручной масштаб
     double dt = simDt(); if (dt <= 0.0) dt = 1.0;
     int t = (int)(n * enemyTimerScale() / dt + 0.5); return t < 1 ? 1 : t;
-}
-struct EMove { double gain, vmax; };
-inline EMove enemyMove(uint8_t ct) {
-    double E = enemySpeedScale() * ROM_WALK34 * simDt();   // ⭐fps-инвариантно + ход 3/4 (ZT 145aa: vel−vel>>2)
-    switch (enemyClass(ct)) {
-        case EC_RANGED_FAST: return {1.0/2*2, 0x40/256.0*E};  // Revenant: >>1 ×2, ±0x40 (быстрейший дальний)
-        case EC_GRENADIER:   return {1.0/8,   0x2d/256.0*E};  // FH-SF: >>3, ±0x2d
-        case EC_MELEE:       return {1.0/4,   0x1e/256.0*E};  // Imp: >>2, ±0x1e
-        case EC_HOPPER:      return {1.0/8,   0x28/256.0*E};  // Hydaca chase: >>3, ±0x28
-        case EC_DOG:         return {1.0/2,   0x48/256.0*E};  // Dog ПОГОНЯ: >>1 (быстро!), ±0x48 (ZT 0x195ba asr#1 / 0x195d2 кламп 0x48). Патруль медленнее — через scale.
-        case EC_BOSS_PROJ:   return {1.0/8,   0x0c/256.0*E};  // Boss1: >>3, ±0x0c (медленный)
-        case EC_BOSS_MELEE:  return (ct == 0x6B) ? EMove{1.0/8, 0x10/256.0*E}   // Boss2: >>3, ±0x10 (медленный, ZT 0x18c98/0x18ca4)
-                                                 : EMove{1.0/4, 0x20/256.0*E};  // Boss3: >>2, ±0x20 (быстрый чардж, ZT 0x1a422)
-        default:             return {1.0/8,   0x28/256.0*E};  // FH/Sgt: >>3, ±0x28
-    }
 }
 // Чит: враги ЗАМЕРЛИ на месте и не стреляют (для отладки), как в читах ZT.
 inline bool& enemiesFrozen() { static bool v = false; return v; }
@@ -607,8 +550,6 @@ inline int hydacaWallDir(const Level& lvl, int floor, double x, double y) {
     if (fy >= 0.875 && hydClimbWall(lvl.cellType(floor, (int)x, (int)std::floor(y + R)))) return 3;  // S
     return -1;
 }
-// PRNG для ИИ врага (как ZT jsr $a5c — случайный сдвиг точки прицела ±1 клетка). LCG, детерминир.
-inline uint32_t enemyRng() { static uint32_t s = 0x13579bdfu; s = s * 1664525u + 1013904223u; return s; }
 // СТЕЛС-ГЕЙТ ПОПАДАНИЯ стрелков (ZT 0x1846e/0x1b342/0x19cf2/0x1aa76/0x18dec/0x1a626 — идентичен у всех):
 // порог d3 по СТОЙКЕ+СВЕТУ, rnd&0x3ff >= d3 → ПРОМАХ. стоя-свет 0x400 (всегда попал) / стоя-тьма 0x300 (25% промах) /
 // присед-свет 0x200 (50%) / присед-тьма 0x17b (~63%). «Тьма» = тёмный режим этажа (ZT -$714e; порт: envMode≥2).
@@ -651,53 +592,33 @@ inline bool enemyLOS(const Level& lvl, int floor, double ex, double ey, double p
         // враг «слеп» у диагонали (баг «детект у диагоналей»). Движение врагов ОСТАЁТСЯ квадратом (ROM 14858, faithful).
         if (ct >= 2 && ct <= 5) { if (cellBlockedAt(ct, wx - cx, wy - cy)) return false; }
         else if (cellBlocks(ct)) return false;                    // сплошная стена закрывает обзор
-        if (cellIsDoor(ct) && doorOpen(floor, cx, cy) < 0.4) return false;  // ЗАКРЫТАЯ дверь блокирует; ОТКРЫТАЯ — пропускает
+        if (cellIsDoor(ct) && doorBlocksTrace(floor, cx, cy)) return false;  // ЗАКРЫТАЯ дверь блокирует; ОТКРЫТАЯ — пропускает
     }
     return true;
 }
 
-// Видимый снаряд врага. mode: 0=прямой, 1=САМОНАВОД (Boss1 0x15f6e — довод курса к игроку), 2=ГРАНАТА (FH-SF 0x13adc —
-// летит по ДУГЕ: z вверх+гравитация, медленнее, крупнее). a.state=mode. Урон игроку по близости; у стены/двери — искра.
-inline void spawnEnemyShot(double x, double y, int f, double dx, double dy, int mode = 0) {
-    Actor& a = allocActor(); a.think = AT_ENEMY_SHOT; a.x = x; a.y = y; a.floor = f;
-    a.state = mode;
-    if (mode == 2) { a.vx = dx * 0.10 * simDt(); a.vy = dy * 0.10 * simDt(); a.z = 0.12; a.vz = 0.045;  // граната: дуга, медленнее
-                     a.tile = A_EXPL_TILE; a.timer = 110; }
-    else           { a.vx = dx * 0.25 * simDt(); a.vy = dy * 0.25 * simDt(); a.tile = A_SPARK_SEQ[0]; a.timer = 80;  // Boss1: прямой, ~0.25кл/кадр (ZT 0x192aa dx·64/dist)
-                     a.z = 8.0; a.vz = (double)((int)(enemyRng() & 7) - 4); }  // ⭐Z-полоса снаряда (ROM 15f38: Z=8, zVel=(rnd&7)−4) — для верт.ДОЖА
-}
+// A null result leaves the dormant marker available for a later tick.
+Actor* spawnOneEnemy(const Level& lvl, int floor, int x, int y, uint8_t ctOv = 0);
 
-// Создать ОДНОГО врага в клетке (x,y) этажа. ctOv≠0 — тип из маркера (эвиктированный враг мог стоять
-// на «чужой» клетке). false = ПРОВАЛ alloc (пул полон, ROM 13466) — вызывающий ОСТАВЛЯЕТ маркер (ретрай).
-inline bool spawnOneEnemy(const Level& lvl, int floor, int x, int y, uint8_t ctOv = 0) {
-    uint8_t ct = ctOv ? ctOv : lvl.cellType(floor, x, y);
-    { int gs = enemyGfxSlot(ct); if (gs < 0 || !g_enemyAnim[gs].ok) return false; }  // билд без декод. спрайтов (June) — не спавним
-    Actor* ap = allocActorPtr(); if (!ap) return false;
-    Actor& a = *ap; a.think = AT_ENEMY; a.floor = floor;
-    a.x = x + 0.5; a.y = y + 0.5; a.hp = enemyHp(ct); a.srcType = ct; a.tile = enemyTileForCt(ct);
-    a.homeX = a.x; a.homeY = a.y;                                          // дом = точка спавна
-    a.state = 0; a.timer = 0; a.fireCd = 20 + ((x * 7 + y * 13) % 40);
-    // Sgt (0x29): таймер трансформации в FH-SF (ZT state6 0x1b51a — морф человека в инопланетянина по истечении времени).
-    if (juneEnemies()) {
-        // BZT 92DC: $38=CD, $39=20. CD снимается первым enemy-think;
-        // двадцатка — начальное окно движения к позиции игрока, не пауза материализации.
-        a.state = 90; a.timer = ticks(20);
-    } else {
-        a.xformT = (ct == 0x29) ? ticks(50 + ((x * 11 + y * 17) % 32)) : 0;
-        a.variant = (ct == 0x2A) ? (uint8_t)((x * 5 + y * 3) & 1) : 0;
-        if (ct == 0x65) { bool onCeil = ((x * 5 + y * 3) & 1); a.z = onCeil ? 1.0 : 0.0; a.variant = onCeil ? 1 : 0; }
-    }
-    { int as = juneEnemies() ? 0x2c : snd::enemyAppearSfx(ct); if (as >= 0) snd::playSfx(as); } // BZT objdef+0x25=0x2C у всех
-    return true;
-}
 // Спавн врага ЗАДАННОГО типа в точке (для консоли). ct — celltype врага (0x29..0x6b).
 inline void spawnEnemyByType(int floor, double x, double y, uint8_t ct) {
     Actor& a = allocActor(); a.think = AT_ENEMY; a.floor = floor;
-    a.x = x; a.y = y; a.hp = enemyHp(ct); a.srcType = ct; a.tile = enemyTileForCt(ct);
+    a.hp = enemyHp(ct);
+    ct = enemySpawnType(ct);
+    a.x = x; a.y = y; a.srcType = ct; a.tile = enemyTileForCt(ct);
     a.homeX = x; a.homeY = y; a.state = juneEnemies() ? 90 : 0; a.timer = juneEnemies() ? ticks(20) : 0; a.fireCd = 20;
     if (!juneEnemies()) {
         a.xformT = (ct == 0x29) ? 300 : 0;
-        if (ct == 0x65) { bool onCeil = (((int)x * 5 + (int)y * 3) & 1); a.z = onCeil ? 1.0 : 0.0; a.variant = onCeil ? 1 : 0; }
+        if (ct == 0x65) {
+            if (ztReleaseEffects()) {
+                a.fireCd = 0;
+                a.timer = 20;
+                a.aimX = x; a.aimY = y;
+            } else {
+                a.variant = (int(x) * 5 + int(y) * 3) & 1;
+                a.z = a.variant;
+            }
+        }
     }
     { int as = juneEnemies() ? 0x2c : snd::enemyAppearSfx(ct); if (as >= 0) snd::playSfx(as); } // BZT objdef+0x25=0x2C у всех
 }
@@ -710,18 +631,39 @@ inline void spawnEnemyByType(int floor, double x, double y, uint8_t ct) {
 // ct: тип врага маркера. 0 = прочитать из грида (первичный маркер уровня); ≠0 = ЭВИКТИРОВАННЫЙ враг
 // (ROM 14a56: даль ≥10 кл → актёр штампуется обратно в грид спящим маркером СВОЕГО ct (+0x46);
 // состояние HP/морфа ТЕРЯЕТСЯ — разбуженный заново враг свежий, ROM-верно).
-struct PendingSpawn { int x, y, floor; uint8_t ct = 0; };
+struct PendingSpawn {
+    int x, y, floor;
+    uint8_t ct = 0;
+    bool alarmPending = false;  // One-shot activation deferred because the pool was full.
+};
 inline std::vector<PendingSpawn>& pendingSpawns() { static std::vector<PendingSpawn> v; return v; }
+// Ниша EC..EF/F4..F7 содержит будущую ПАРУ врагов.  В ROM загрузчик учитывает
+// её как два врага ещё до выстрела; резерв держит тот же счёт до финального кадра.
+struct JuneNicheReserve { int x, y, floor; };
+inline std::vector<JuneNicheReserve>& juneNicheReserves() { static std::vector<JuneNicheReserve> v; return v; }
+struct JuneNicheAnim { int x, y, floor, ticks = 0; };
+inline std::vector<JuneNicheAnim>& juneNicheAnimations() { static std::vector<JuneNicheAnim> v; return v; }
+inline bool juneNicheInitialId(uint8_t id) {
+    return (id >= 0xEC && id <= 0xEF) || (id >= 0xF4 && id <= 0xF7);
+}
 inline int pendingOnFloor(int floor) {
     int n = 0; for (auto& m : pendingSpawns()) if (m.floor == floor) ++n; return n;
 }
+inline int juneNicheReservedOnFloor(int floor) {
+    int n = 0; for (auto& n0 : juneNicheReserves()) if (n0.floor == floor) ++n; return n;
+}
 inline void collectEnemyMarkers(const Level& lvl, int floor) {        // ПЕРВЫЙ визит этажа: собрать маркеры (append, НЕ спавнить)
     auto& p = pendingSpawns();
+    auto& niches = juneNicheReserves();
     for (int y = 0; y < lvl.H; ++y)
         for (int x = 0; x < lvl.W; ++x)
             if (cellIcon(lvl.cellType(floor, x, y)) == 9) p.push_back({x, y, floor, lvl.cellType(floor, x, y)});
+            else if (juneEnemies() && juneNicheInitialId(lvl.cellId(floor, x, y))) niches.push_back({x, y, floor});
 }
-inline void clearFloorState() { pendingSpawns().clear(); }            // полный сброс (смена уровня/эпизода)
+inline void clearFloorState() {                                       // полный сброс (смена уровня/эпизода)
+    pendingSpawns().clear(); juneNicheReserves().clear(); juneNicheAnimations().clear();
+}
+
 // КАРТА-ОГОНЬ: клетки celltype 0x18 (Flame) → вечный AT_FIRE (хазард). Вызывать при загрузке/смене этажа.
 inline std::unordered_set<int>& fireExtinguished() { static std::unordered_set<int> s; return s; }  // потушенные клетки (floor*1024+y*32+x)
 inline void spawnMapFires(const Level& lvl, int floor) {
@@ -740,100 +682,111 @@ inline void spawnMapFires(const Level& lvl, int floor) {
                 staticActors().push_back(a);
             }
 }
-// ⭐STEP-ON УРОН ОГНЁМ ИГРОКУ (ZT e662 через e3f8): срабатывает ПРИ СМЕНЕ КЛЕТКИ (не per-frame — ROM e88e сравнивает
-// клетку под игроком с прошлой -0x71ea). Игрок ВОШЁЛ в клетку карта-огня 0x18 → РАЗОВЫЙ урон = 16−(dist>>6) (ZT d800),
-// где dist = смещение от центра клетки в юнитах (256/кл). Костюм (fireImmune) гасит (ROM d7dc→10f98 расход костюма, без HP).
-// ⚠НЕ радиус вокруг очага (был баг 0.19) и НЕ периодический — проходишь огонь = теряешь ~14-16 HP за клетку, стоишь = не жжёт.
+// Legacy builds settle suit charges on the next tick. Rev A consumes them at impact.
 inline int& suitBurnAbsorbs() { static int n = 0; return n; }   // поглощённые костюмом ожоги (main списывает заряд id5)
 // ⭐КОНЕЦ ЭПИЗОДА (ROM: смерть БОССА 0x67/0x6A/0x6B → -$58dc=0xF; гл.цикл 1728 дотикивает → -$58de=1 →
 // выход из геймплея на 1a40: слайд-заставка → эпизод+1 → пароль → загрузка нового эпизода; после 3-го → финал).
 // Порт: смерть босса ставит episodeEndT=15; main разруливает заставки/переход. Boss3 (0x6A) триггерит только
 // НАСТОЯЩУЮ смерть (притворство state99/воскрешение не проходит через death-путь).
 inline int& episodeEndT() { static int t = 0; return t; }
-inline void updatePlayerStepOnFire(const Camera& cam) {
-    PlayerState& p = player();
-    int cx = (int)cam.px, cy = (int)cam.py;
-    int key = cellKey(cam.floor, cx, cy);
-    if (key == p.lastCellKey) return;                    // клетка не сменилась → step-on не триггерится (ZT e88e)
-    p.lastCellKey = key;
-    for (int pass = 0; pass < 2; ++pass)                 // карта-огни живут в СТАТИК-мире (грид-клетки ROM), пул — на всякий
-      for (auto& e : (pass ? staticActors() : actors()))
-        if (e.active && e.think == AT_FIRE && e.state == 0 && e.floor == cam.floor &&
-            (int)e.x == cx && (int)e.y == cy) {          // вошёл в клетку карта-огня
-        if (p.fireImmune) { ++suitBurnAbsorbs(); return; }   // костюм гасит ожог; расход 1.0 спишет main (ROM d7dc→10f98)
-        int distU = (int)(std::hypot(cam.px - e.x, cam.py - e.y) * 256.0);    // смещение от центра клетки (юниты)
-        int dmg = 16 - (distU >> 6); if (dmg < 1) dmg = 1;                    // ZT d800: 16 − (dist>>6)
-        damagePlayer(dmg, cam.px, cam.py, e.x, e.y);
-        return;
-    }
-}
 // «НЕУБИТЫЕ ВРАГИ» для счётчика кокпита (ZT 57e0c): живые актёры-враги этажа + ещё НЕ РАЗБУЖЕННЫЕ маркеры
 // в гриде (спящие ct 0x29-0x2B/0x65-0x6B, у нас = pendingSpawns). Кламп 99 (2 цифры, ZT 1e00e).
 inline int enemyCountRemaining(int floor) {
-    int n = aliveEnemies(floor) + pendingOnFloor(floor);              // маркеры ТОЛЬКО этого этажа (грид этажа, ROM 57e5c)
+    int n = aliveEnemies(floor) + pendingOnFloor(floor) +             // грид-маркеры этого этажа (ROM 57E5C)
+            juneNicheReservedOnFloor(floor) * 2;                      // BZT loader 0B94A4: каждая ниша = два будущих врага
     return n > 99 ? 99 : n;
 }
-// ⭐ЭТАЖ ПРОГРЕССА (ROM -$58D6): двигается только через ЗАЧИСТКУ (b8fc→57ec4). Счётчик врагов кокпита и
-// пересчёт SECURED (57e0c) считают ИМЕННО его, не текущий этаж камеры — спуск без зачистки оставляет
-// счётчик на прежнем этаже (ROM-верно). Обновляет main; renderReference читает для HUD.
+bool projectileStepBlocked(const Level& level, int floor, double x, double y);
+int ztEnemiesRemaining(const Level& level, int floor, uint32_t visited, bool enemiesOn);
+int ztHudEnemyCount(const Level& level, int currentFloor, uint32_t visited, bool enemiesOn,
+                    int progressCount = -1);
+// ROM -$58D6. Clearance and passwords always use the first unsecured floor.
 inline int& pwProgressFloor() { static int f = 0; return f; }
-// ⭐ДАЛЬНОСТЬ ОБЗОРА/АКТИВАЦИИ по освещению (ROM -$714c, сеттеры 1d66/1d46): Bright=0x10=16 клеток,
-// No-ceiling=0xC=12, Dim/Haze/Black=5; ФОНАРЬ или НОЧНИК форсят 16 (1d5e/11286) — свет ВЫДАЁТ игрока:
-// в темноте враги активируются с 5 клеток, со включённым фонарём — с 16 («враги реагируют на фонарик»).
 // ⭐June 145BE: перехват = игрок + его скорость; прошлотиковая поза игрока (обновляет updateActors)
 inline double& juneppx() { static double v = 0; return v; }
 inline double& juneppy() { static double v = 0; return v; }
 // RedMan (BZT 15EF8) крадёт четверть заряда случайного занятого слота. Inventory объявлен
 // в weapons.hpp, поэтому actors не знает его тип и вызывает установленный main'ом узкий callback.
 inline std::function<bool()>& juneDrainInventoryFn() { static std::function<bool()> fn; return fn; }
-inline double lightRange(int env) {
-    if (nvActive() || flActive()) return 16.0;
-    if (env == 0) return 16.0;                       // Bright
-    if (env == 3) return 12.0;                       // No-ceiling
-    return 5.0;                                      // Dim/Haze/Black
-}
-inline void updateEnemySpawns(const Level& lvl, int floor, double px, double py, double range = 0.0) {
-    // ⭐ПРОБУЖДЕНИЕ по ROM (рендер-wake 9a6a: спящий маркер-СТАТУЯ оживает при dist<0x800 = 8 кл):
-    // кап 8 кл; в темноте окно обзора -$714c (5 кл) режет раньше — фонарь/ночник поднимают до капа.
-    // Статуи маркеров этажа рисуются в updateActors → враги больше не «появляются из ниоткуда».
-    if (range <= 0.0) range = std::min(8.0, lightRange(lvl.env(floor)));
-    auto& p = pendingSpawns();
-    for (size_t i = 0; i < p.size(); ) {                              // спавн маркеров в радиусе (box ±range) от игрока
-        if (p[i].floor != floor) { ++i; continue; }                   // маркеры других этажей спят (прокси 11×11 = этаж игрока)
-        double mx = p[i].x + 0.5, my = p[i].y + 0.5;
-        // LOS-гейт: не спавнить СКВОЗЬ стену/ЗАКРЫТУЮ дверь (юзер: «триггерятся до того как дверь открыл»)
-        if (std::abs(px - mx) <= range && std::abs(py - my) <= range && enemyLOS(lvl, floor, mx, my, px, py) &&
-            spawnOneEnemy(lvl, floor, p[i].x, p[i].y, p[i].ct)) {   // провал alloc (ROM 13466) → маркер ОСТАЁТСЯ, ретрай
-            p[i] = p.back(); p.pop_back();
-        } else ++i;
-    }
-}
-// Враги ОТКРЫВАЮТ дверь, на/у которой стоят (чтобы проходить через двери, как игрок — а не клипать закрытую).
-// Враги, ОТКРЫВАЮЩИЕ двери (ZT 5 зовов b1c4/b202): Sgt 0x29, FH-SF 0x69, Boss1 0x67, Boss2 0x6B, Boss3 0x6A.
-// FH 0x2A, Imp 0x2B, Hydaca 0x65, Revenant 0x66, Dog 0x68 — НЕ открывают (закрытая дверь их блокирует).
-inline bool enemyOpensDoors(uint8_t ct) {
-    return ct == 0x29 || ct == 0x67 || ct == 0x69 || ct == 0x6A || ct == 0x6B;
-}
-inline void openDoorsAtEnemies(const Level& lvl, int floor) {
-    // ⭐ROM b3ae-b3d4: живой актёр с бит4 в дверной клетке = «кто-то в клетке» → b35c держит/открывает
-    // дверь (+0x20/тик). Фазу двигает ЕДИНАЯ точка rcUpdateDoors (иначе двойной счёт со встречным
-    // закрытием); тут — только пометка удержания + звук начала открытия (AI-сайты 18d32/191ce: 0x67 d740).
-    auto& m = doorMap();
-    for (auto& a : actors()) {
-        if (!a.active || a.think != AT_ENEMY || a.floor != floor) continue;   // AT_CORPSE НЕ держит (смерть чистит бит4, andi #$ff2f)
-        int cx = (int)a.x, cy = (int)a.y;
-        if (cx < 0 || cy < 0 || cx >= lvl.W || cy >= lvl.H) continue;
-        if (!cellIsDoor(lvl.cellType(floor, cx, cy))) continue;
-        int k = doorKey(floor, cx, cy);
-        doorHoldSet().insert(k);                         // пометка «актёр в клетке» (живёт 1 тик, чистит rcUpdateDoors)
-        double prev = (m.count(k) ? m[k] : 0.0);
-        if (prev <= 0.0) {
-            // ⭐враг СОЗДАЁТ запись сам (ROM b1c4: стартовая фаза 0x20) — иначе prev вечно 0 и звук
-            // 0x67 играл КАЖДЫЙ тик, пока враг стоит в двери («зацикленный звук двери» — юзер).
-            m[k] = 0.25;
-            snd::playSfx(0x67);   // ⭐ЗВУК ДВЕРИ 0x67 один раз при НАЧАЛЕ открытия врагом (ZT AI-сайты, d740 = только этаж игрока)
+void updateEnemySpawns(const Level& lvl, const Camera& cam);
+
+// BZT June 131AA → 13276 → 13792.  При выстреле/взрыве сканируется квадрат
+// (2r+1)² вокруг точки; только начальные кадры ниши EC..EF/F4..F7 заводят
+// запись.  30 записей — точный размер таблицы $74CA.
+inline void triggerJuneNicheWalls(Level& lvl, int floor, int hitX, int hitY, int radius = 1) {
+    if (!juneEnemies() || floor < 0 || floor >= lvl.floors) return;
+    auto& anim = juneNicheAnimations();
+    for (int y = hitY - radius; y <= hitY + radius; ++y)
+        for (int x = hitX - radius; x <= hitX + radius; ++x) {
+            if ((unsigned)x >= lvl.fw[floor] || (unsigned)y >= lvl.fh[floor]) continue;
+            if (!juneNicheInitialId(lvl.cellId(floor, x, y))) continue;
+            bool alreadyActive = false;
+            for (const JuneNicheAnim& n : anim)
+                if (n.floor == floor && n.x == x && n.y == y) { alreadyActive = true; break; }
+            if (!alreadyActive && anim.size() < 30) anim.push_back({x, y, floor, 0});
         }
+}
+
+inline bool spawnJuneNicheEnemy(int floor, double x, double y, uint8_t ct, double aimX, double aimY) {
+    const int gs = enemyGfxSlot(ct);
+    if (gs < 0 || !g_enemyAnim[gs].ok) return false;
+    Actor* ap = allocActorPtr();
+    if (!ap) return false;
+    Actor& a = *ap;
+    a.think = AT_ENEMY; a.floor = floor; a.x = x; a.y = y;
+    a.homeX = x; a.homeY = y; a.hp = enemyHp(ct); a.srcType = ct; a.tile = enemyTileForCt(ct);
+    a.state = 90; a.timer = ticks(20); a.fireCd = 20;
+    a.aimX = aimX; a.aimY = aimY; a.juneNichePair = true;
+    snd::playSfx(0x2c);                                           // A256/A27C +0x24 → 93FC
+    return true;
+}
+
+inline void updateJuneNicheWalls(Level& lvl, const Camera& cam) {
+    if (!juneEnemies()) return;
+    static constexpr uint8_t stage0[8] = {0xEC,0xED,0xEE,0xEF,0xF4,0xF5,0xF6,0xF7};
+    static constexpr uint8_t stage1[8] = {0xF0,0xF1,0xF2,0xF3,0xF8,0xF9,0xFA,0xFB};
+    static constexpr uint8_t stage2[8] = {0xE8,0xE9,0xEA,0xEB,0xE4,0xE5,0xE6,0xE7};
+    static constexpr uint8_t stage3[4] = {0xFC,0xFD,0xFE,0xFF};
+    auto& anim = juneNicheAnimations();
+    auto& reserves = juneNicheReserves();
+    for (size_t i = 0; i < anim.size();) {
+        JuneNicheAnim& n = anim[i];
+        if (++n.ticks < 8) { ++i; continue; }
+        n.ticks = 0;
+        const uint8_t id = lvl.cellId(n.floor, n.x, n.y);
+        int idx = -1;
+        for (int k = 0; k < 8; ++k) if (id == stage0[k]) { idx = k; break; }
+        if (idx >= 0) { lvl.setCell(n.floor, n.x, n.y, stage1[idx]); ++i; continue; }
+        for (int k = 0; k < 8 && idx < 0; ++k) if (id == stage1[k]) { idx = k; }
+        if (idx >= 0) { lvl.setCell(n.floor, n.x, n.y, stage2[idx]); ++i; continue; }
+        for (int k = 0; k < 8 && idx < 0; ++k) if (id == stage2[k]) { idx = k; }
+        if (idx < 0) { anim[i] = anim.back(); anim.pop_back(); continue; }
+
+        const int dir = idx & 3;
+        lvl.setCell(n.floor, n.x, n.y, stage3[dir]);                // 131A2/131A6
+        const uint8_t ct = idx < 4 ? 0x29 : 0x2A;                   // A256 RedRobo / A27C Purple
+        double x1 = n.x + 0.25, y1 = n.y - 0.0625;
+        double x2 = n.x + 0.765625, y2 = n.y - 0.0625;
+        if (dir == 1) { y1 = y2 = n.y + 1.0625; }
+        else if (dir == 2) { x1 = x2 = n.x + 1.0625; y1 = n.y + 0.25; y2 = n.y + 0.765625; }
+        else if (dir == 3) { x1 = x2 = n.x - 0.0625; y1 = n.y + 0.25; y2 = n.y + 0.765625; }
+        // 13C06: обе записи CD/14, но их стартовые цели — диагональные ±0x80 от игрока.
+        (void)spawnJuneNicheEnemy(n.floor, x1, y1, ct, cam.px + 0.5, cam.py - 0.5);
+        (void)spawnJuneNicheEnemy(n.floor, x2, y2, ct, cam.px - 0.5, cam.py + 0.5);
+        for (size_t r = 0; r < reserves.size(); ++r)
+            if (reserves[r].floor == n.floor && reserves[r].x == n.x && reserves[r].y == n.y) {
+                reserves[r] = reserves.back(); reserves.pop_back(); break;
+            }
+        anim[i] = anim.back(); anim.pop_back();
     }
+}
+// Открывание дверей — поведение только старого ZT/ZTU: Sgt 0x29, FH-SF 0x69 и три босса.
+// В BZT June пять ИИ (RedRobo, Purple, Man, RedMan, GrenMan) доходят лишь до
+// коллизии $1723A: вызова обработчика двери в их коде нет, поэтому закрытая дверь
+// блокирует каждого из них.
+inline bool enemyOpensDoors(uint8_t ct) {
+    if (juneEnemies()) return false;
+    return ct == 0x29 || ct == 0x67 || ct == 0x69 || ct == 0x6A || ct == 0x6B;
 }
 // Спавн ВСЕХ врагов сразу (для дампа/скриншота — не геймплей).
 inline void spawnEnemiesFromLevel(const Level& lvl, int floor) {
@@ -849,7 +802,13 @@ inline void spawnEnemiesFromLevel(const Level& lvl, int floor) {
 // (b130/b168 → пусто НАВСЕГДА) + 15d18 разбудить врагов 11×11 + сирена 0x70/дверь 0x67. Одноразово (state2).
 // Простреливание (hHit 15e4e): 1 HP → взрыв 0x8A + падение с потолка, тревога НЕ срабатывает (destroyAlarmCam).
 // Рендер: реальный мигающий спрайт камеры (draw 15d84, tile 19/20 банка объектов) — см. pushCameraBillboards.
-struct AlarmCam { int x, y, floor; int state = 0; int timer = 0; bool dead = false; };
+struct AlarmCam {
+    int x, y, floor;
+    int state = 0, timer = 0;
+    bool dead = false;
+    static constexpr int destructionEnd = 10;
+    int destructionPhase = destructionEnd;  // transient, like other weapon effects
+};
 inline std::vector<AlarmCam>& alarmCams() { static std::vector<AlarmCam> v; return v; }
 inline void collectAlarmCams(const Level& lvl, int floor) {           // ПЕРВЫЙ визит этажа: собрать камеры 0x26 (append)
     auto& v = alarmCams();
@@ -872,38 +831,13 @@ inline bool alarmCamDeadAt(int floor, int cx, int cy) {              // для �
 // СБИТЬ камеру (ZT hHit 15e4e: 1 хит → взрыв 0x8A + падение, тревога НЕ срабатывает).
 inline void destroyAlarmCam(int idx) {
     auto& c = alarmCams()[idx];
+    if (c.dead) return;
     c.dead = true; c.state = 2;                                      // мертва + «сработавшей» (updateAlarmCams пропустит)
-    spawnExplosionA(c.x + 0.5, c.y + 0.5, c.floor, 0.7);            // взрыв на высоте камеры
+    c.destructionPhase = 0;
     snd::ev(snd::SFX_EXPLOSION);
 }
 // ТРЕВОГА (ZT 15b52): открыть/разрушить двери+стены 11×11 (15c74) + разбудить врагов 11×11 (15d18).
-inline void triggerAlarm(const Level& lvl, int floor, int cx, int cy, double px, double py) {
-    for (int dy = -5; dy <= 5; ++dy)                                  // 15c74: скан 11×11 (±5)
-        for (int dx = -5; dx <= 5; ++dx) {
-            int x = cx + dx, y = cy + dy;
-            if (x < 0 || y < 0 || x >= lvl.W || y >= lvl.H) continue;
-            uint8_t ct = lvl.cellType(floor, x, y);
-            if (ct == 0x06 || ct == 0x07 || ct == 0x83 || ct == 0x84) // двери 06/07 (b130/b168) + стены 83/84
-                requestDestruct(floor, x, y);                         // → 0x2D/0x2E → пусто НАВСЕГДА (applyDestruct)
-        }
-    auto& p = pendingSpawns();                                        // 15d18: разбудить/заспавнить спящих врагов 11×11
-    for (size_t i = 0; i < p.size();) {
-        // ⚠ФИЛЬТР ЭТАЖА обязателен (persist-баг 2026-07-16): маркеры ВСЕХ посещённых этажей в одном списке —
-        // без фильтра тревога спавнила врагов ЧУЖИХ этажей по совпадению координат («стреляющие спрайты» эп2 эт4)
-        if (p[i].floor == floor && std::abs(p[i].x - cx) <= 5 && std::abs(p[i].y - cy) <= 5 &&
-            spawnOneEnemy(lvl, floor, p[i].x, p[i].y, p[i].ct)) {   // провал alloc → маркер остаётся
-            p[i] = p.back(); p.pop_back();
-        } else ++i;
-    }
-    for (auto& a : actors()) {                                        // все враги радиуса → бегут к игроку (тревога = знают где ты)
-        if (!a.active || a.think != AT_ENEMY || a.floor != floor) continue;
-        if (std::abs((int)a.x - cx) <= 5 && std::abs((int)a.y - cy) <= 5 && a.state == 0) {
-            a.state = 1; a.aimX = px; a.aimY = py;
-        }
-    }
-    snd::playSfx(0x70);                                               // сирена тревоги
-    snd::playSfx(0x67);                                               // звук двери
-}
+void triggerAlarm(const Level& lvl, int floor, int cx, int cy, double px, double py);
 // ⭐СТРОГИЙ 5-ЛУЧЕВОЙ LOS камеры (ROM 166a0): камера видит игрока ⟺ ВСЕ 5 лучей чисты — центр + смещения ТОЧКИ
 // КАМЕРЫ на ±0x1c (±0.109 кл) по X и по Y. Строже одиночного луча: убирает срабатывания из-за угла/сбоку (fidelity;
 // каждый луч = enemyLOS = порт-версия ROM-луча 166e8: cell-march, блок на стенах/закрытых дверях, диагонали полуплоскостью).
@@ -915,22 +849,7 @@ inline bool cameraLOS(const Level& lvl, int floor, double cx, double cy, double 
         && enemyLOS(lvl, floor, cx,     cy + o, px, py)
         && enemyLOS(lvl, floor, cx,     cy - o, px, py);
 }
-inline void updateAlarmCams(const Level& lvl, int floor, double px, double py) {
-    int fg = playerFighter();
-    double range = (fg == 4) ? (0x180 / 256.0) : (0x300 / 256.0);     // боец4 (стелс) детектится ближе (1.5кл), иначе 3кл
-    for (auto& c : alarmCams()) {
-        if (c.floor != floor || c.state == 2) continue;              // state2 = уже сработала (одноразово)
-        double dist = gameDist(px - (c.x + 0.5), py - (c.y + 0.5));  // октаг. d7c0
-        if (c.state == 0) {                                          // ДЕТЕКТ: дистанция + строгий 5-лучевой LOS (166a0)
-            if (dist <= range && cameraLOS(lvl, floor, c.x + 0.5, c.y + 0.5, px, py)) {
-                c.state = 1; c.timer = (fg == 4) ? 0x31 : 0x21;      // ВЗВОД: 49/33 тика
-            }
-        } else {                                                     // state1: ВЗВОД
-            if (--c.timer <= 0) { triggerAlarm(lvl, floor, c.x, c.y, px, py); c.state = 2; }
-            else if ((c.timer & 7) == 0) snd::playSfx(0x71);         // ПИСК каждые 8 тиков
-        }
-    }
-}
+void updateAlarmCams(const Level& lvl, int floor, double px, double py);
 // РЕНДЕР камер: пушим ЖИВЫЕ камеры этажа в worldFx как высоко-настенные билборды (сбитые — не пушим → исчезают).
 // РЕАЛЬНЫЙ спрайт (draw 15d84, eda0-билборд как декор): камера безопасности с МИГАЮЩИМ объективом —
 // банк объектов 0x10E9BE, tile 19 = 0x110FBE (диод ВЫКЛ) ↔ tile 20 = 0x1111BE (диод ВКЛ), чередуются по
@@ -945,6 +864,7 @@ inline void pushCameraBillboards(int floor) {
     for (auto& c : alarmCams()) {
         if (c.floor != floor || c.dead) continue;
         WorldFx fx; fx.wx = c.x + 0.5; fx.wy = c.y + 0.5; fx.floor = floor;
+        if (ztReleaseEffects()) fx.effect = EffectSprite::AlarmCamera;
         fx.tile = tile; fx.topOff16 = -8; fx.hFrac16 = 6; fx.wFrac16 = 6;  // потолочная камера безопасности (eda0 0x110FBE/0x1111BE), квадрат 32×32
         worldFx().push_back(fx);
     }
@@ -956,23 +876,37 @@ inline void pushCameraBillboards(int floor) {
 // v=unit(от источника)·(урон>>3), вычитает HP (может уйти В МИНУС). СМЕРТЬ НЕ мгновенная — труп появляется в think
 // ТОЛЬКО когда нокбэк-скорость ЗАТУХАЕТ ниже 0x0a И HP<0 (sub_01887a $188b2: tst $36; bmi death). Поэтому ПОКА
 // СТРЕЛЯЕШЬ — каждый выстрел освежает скорость → враг ДЕРЖИТСЯ в стаггере; перестал → скорость села → труп.
-inline void hitEnemy(Actor& a, int dmg, double fromX, double fromY, int romDmg = -1, int weaponId = -1) {
+enum class HitContext { Normal, Flame, NearExplosion };
+int ztDamageUnits(Actor& actor, int raw);
+void hitZtCrawler(Actor& a, int damage, double sx, double sy);
+inline void hitEnemy(Actor& a, int dmg, double fromX, double fromY, int romDmg = -1, int weaponId = -1,
+                     HitContext context = HitContext::Normal) {
     // BZT June hHit: states 2/5/6 не принимают повторный hit до завершения реакции.
     if (juneEnemies() && a.think == AT_ENEMY && a.juneHitState != 0) return;
     if (romDmg < 0) romDmg = dmg * 100;                                   // реконструкция ROM-урона (порт-урон = ROM/100)
     a.hp -= dmg;
     double dx = a.x - fromX, dy = a.y - fromY, d = std::hypot(dx, dy);    // отлёт ОТ источника
+    // June hHit 14430 зовёт 1816A на каждое принятое попадание. В отличие
+    // от ZT это не зависит от смерти и не использует его фиксированный obj-банк.
+    if (juneEnemies() && a.think == AT_ENEMY) spawnJuneHitGibs(a.x, a.y, a.floor, dx, dy);
     // КРОВЬ-ВСПЛЕСК (ZT hHit 0x187c8→0x157ca): брызги ТОЛЬКО на СМЕРТЕЛЬНОМ ударе (killing blow) с уроном ≥0x338 —
     // дизасм: `tst $36; bmi skip; sub d0,$36; bpl skip` = splat лишь когда HP переходит ≥0→<0 (НЕ живые удары, НЕ труп).
     // Постоянная «кровь трупа» — это АНИМАЦИЯ СПРАЙТА (напр. FH модель B, кадры a4 с брызгами), а не частицы.
     bool killedNow = (a.hp <= 0 && a.hp + dmg > 0);                       // этот удар убил (был жив, стал мёртв)
-    if (enemyBleeds(a.srcType) && romDmg >= 0x338 && killedNow) {
+    if (ztReleaseEffects() && a.hp + dmg > 0) {
+        const bool organic = a.srcType == 0x29 || a.srcType == 0x2a || a.srcType == 0x2b ||
+                             a.srcType == 0x68 || a.srcType == 0x69;
+        if (a.srcType == 0x65 || (organic && killedNow && romDmg >= 824))
+            a.burned = context != HitContext::Normal;
+    }
+    const bool showBlood = !ztReleaseEffects() || context != HitContext::Flame;
+    if (showBlood && enemyBleeds(a.srcType) && romDmg >= 0x338 && killedNow) {
         int n = bloodParticleCount(romDmg);
         if (n > 0) spawnBlood(a.x, a.y, a.floor, dx, dy, n);
     }
     // СМЕРТЕЛЬНЫЙ ФОНТАН БОССОВ: на УБОЙНОМ ударе (HP из ≥0 в <0) — двойной вызов d0=0x400 (ZT receive: 0x194da/e2, 0x18ffa/02,
     // 0x1a8a6/ae), ~10 частиц. БЕЗ гейта ≥0x338 (форс d0=0x400). Гейт killedNow — НЕ повторять на трупе (ZT: `bmi` если HP уже <0).
-    if (killedNow && enemyDeathGush(a.srcType)) {
+    if (showBlood && killedNow && enemyDeathGush(a.srcType)) {
         int n = bloodParticleCount(0x400);
         spawnBlood(a.x, a.y, a.floor, dx, dy, n); spawnBlood(a.x, a.y, a.floor, dx, dy, n);
     }
@@ -983,6 +917,10 @@ inline void hitEnemy(Actor& a, int dmg, double fromX, double fromY, int romDmg =
     // ⭐HYDACA (ZT hHit 0x1575c): попадание СБИВАЕТ в state2 (z-vel=0 → ПАДЕНИЕ гравитацией), НЕ обычный xy-стаггер.
     // На ПОЛУ ($24=−24, z≈0) → z-vel=+8 = ПОДПРЫГ вверх. Иначе (потолок/висит) → падает вниз. Горизонт гасится (ZT asr).
     if (!juneEnemies() && a.think == AT_ENEMY && a.srcType == 0x65) {
+        if (ztReleaseEffects()) {
+            hitZtCrawler(a, romDmg, fromX, fromY);
+            return;
+        }
         a.state = 1;                                              // активна, БАЛЛИСТИКА (не climb=state2)
         if (a.z <= 0.05) a.vz = 8.0 / 48.0;                       // на ПОЛУ → ПОДПРЫГ вверх (ZT 0x1575c: z-vel=+8; шкала 48 units)
         else if (a.vz >= 0.0) a.vz = -0.0001;                     // на ПОТОЛКЕ/висит → начать ПАДАТЬ из покоя (ZT z-vel=0, гравитация разгонит)
@@ -1031,11 +969,12 @@ inline const uint8_t JUNE_WALK_PAT[8][32] = {
     {1,1,1,1,1,2,2,2,2,3,3,3,3,3,4,4,4,4,5,5,5,5,5,6,6,6,6,7,7,7,7,7},
     {1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,6,6,6,6,7,7,7,7,8,8,8,8}};
 // Суб-кадр ходьбы по ROM-модели: nf = ВСЕ суб-кадры (0=стоячий + 1..N ходьба). Вызывать 1×/тик (аккумулирует).
-inline uint8_t walkFrame(Actor& a, int nf) {
+inline uint8_t walkFrame(Actor& a, int nf, bool advance = true) {
     if (nf <= 1) return 0;
-    int spd = (int)std::lround(gameDist(a.vx, a.vy) * 256.0);   // октаг. d7c0, ед. 256/кл
+    int spd = juneEnemies() ? (int)std::lround(gameDist(a.vx, a.vy) * 256.0)
+                            : enemyOctagonal(std::lround(a.vx * 256), std::lround(a.vy * 256));   // октаг. d7c0, ед. 256/кл
     if (spd < 4) return 0;                                      // стоит → стоячая поза (ROM 1bb82 bcs)
-    a.walkAcc += spd;
+    if (advance) a.walkAcc = (a.walkAcc + spd) & 0xffff;
     int n = nf - 1; if (n > 8) n = 8;                           // ходячих суб-кадров (LUT покрывает 1..8)
     const uint8_t (*pat)[32] = juneEnemies() ? JUNE_WALK_PAT : WALK_PAT;
     return pat[n - 1][(a.walkAcc >> 3) & 31];                   // значения 1..n
@@ -1055,7 +994,7 @@ inline void corpseHit(Actor& a, double fromX, double fromY, int raw) {
 
 // ── HIT-SCAN УРОН: луч от (px,py) вдоль (dx,dy) — если встречает врага раньше стены, наносит урон. ──
 // Возвращает true, если попал во врага (тогда искру ставим во враге), и точку попадания (hx,hy).
-inline bool damageRay(const Level& lvl, int floor, double px, double py, double dx, double dy,
+inline bool damageRay(Level& lvl, int floor, double px, double py, double dx, double dy,
                       int weaponId, double& hx, double& hy) {
     double x = px, y = py;
     for (int i = 0; i < 1024; ++i) {
@@ -1066,7 +1005,8 @@ inline bool damageRay(const Level& lvl, int floor, double px, double py, double 
                 hx = a.x; hy = a.y;
                 double dd = gameDist(a.x - px, a.y - py);              // дистанция (октаг. d7c0) → дист-урон оружия
                 int raw = playerWeaponRawDamage(weaponId, dd);         // ROM-урон (для гейта крови ≥0x338)
-                int dmg = raw > 0 ? (raw / 100 < 1 ? 1 : raw / 100) : 0;
+                if (ztReleaseEffects() && !raw) return true;
+                int dmg = ztReleaseEffects() ? ztDamageUnits(a, raw) : (raw > 0 ? std::max(1, raw / 100) : 0);
                 hitEnemy(a, dmg, px, py, raw, weaponId);               // урон + отлёт + кровь(по raw) + труп/искра
                 return true;
             }
@@ -1084,7 +1024,11 @@ inline bool damageRay(const Level& lvl, int floor, double px, double py, double 
         int ci = liveAlarmCamAt(floor, cx, cy);                                   // КАМЕРА-ТРЕВОГА в клетке луча → СБИТЬ (1 хит), тревога не сработает
         if (ci >= 0) { destroyAlarmCam(ci); hx = cx + 0.5; hy = cy + 0.5; return true; }
         if (cellBlockedAt(lvl.cellType(floor, cx, cy), nx - cx, ny - cy)) {        // ДИАГОНАЛЬ учитывается (полуплоскость)
-            if (wallIsSecret(lvl.cellType(floor, cx, cy))) requestDestruct(floor, cx, cy);  // ТОЛЬКО секрет-стены (a6bc: смена текстуры); 0x83/84 пуля НЕ ломает (тревога-камера)
+            const uint8_t ct = lvl.cellType(floor, cx, cy);
+            const double d2 = (nx - px) * (nx - px) + (ny - py) * (ny - py);
+            if (wallIsShootable(ct) && d2 <= SHOOTABLE_WALL_RANGE * SHOOTABLE_WALL_RANGE)
+                requestDestruct(floor, cx, cy);  // 9CFC: короткий луч, 0x7D/0x83/0x84 пулей не ломаются
+            triggerJuneNicheWalls(lvl, floor, cx, cy);              // debug-ray следует 12A16 так же, как настоящий промах
             break;
         }
         x = nx; y = ny;
@@ -1124,45 +1068,49 @@ inline int damageEnemiesAt(int floor, double x, double y, double r, int dmg) {
 // Взрыв гранаты/ракеты/мины: спавн объекта-взрыва. ⭐ROM-ТАЙМИНГ (13dcc→14196): урон-рассылка (blast 16294)
 // происходит НЕ сразу, а на 2-м ТИКЕ жизни взрыва ($1e==2) → цепная детонация распространяется с задержкой
 // +2 тика на звено (как в игре). state=1 = «blast ещё не сработал» (AT_EXPLOSION think зовёт blastAt).
-inline void explodeAt(const Level& lvl, double x, double y, int f, const Camera& cam, double z = 0.5, int weaponId = -1) {  // z = высота очага (0 пол / 0.5 глаз)
-    (void)lvl; (void)cam;                                        // урон — отложенно в blastAt (тик 2)
-    Actor& e = spawnExplosionA(x, y, f, z);
-    e.state = 1; e.weaponId = weaponId;                          // pending blast
-    snd::ev(snd::SFX_EXPLOSION);                                 // звук взрыва (13dcc: 0x8A сразу при спавне)
+inline void installExplosion(Actor& a) {
+    if (a.think == AT_MINE) a.z = 0.0;
+    a.think = AT_EXPLOSION;  // InstallExplosionCallbacks ($013DE8) reuses the projectile slot.
+    a.tile = A_EXPL_TILE;
+    a.vx = a.vy = a.vz = 0;
+    a.timer = -1;            // Phase zero starts on the detonation tick, regardless of pool order.
+    a.state = 1;
 }
-// ДЕТОНАЦИЯ АКТЁРА-ВЗРЫВЧАТКИ (ROM receive 13ad2 → 13dcc: актёр «становится взрывом»): снять + спавн pending-взрыва.
-inline void detonateActor(const Level& lvl, Actor& a, const Camera& cam) {
-    double z = (a.think == AT_MINE) ? 0.0 : a.z;
-    a.active = false;
-    explodeAt(lvl, a.x, a.y, a.floor, cam, z, a.weaponId);
+inline void detonateActor(Level& lvl, Actor& a) {
+    triggerJuneNicheWalls(lvl, a.floor, (int)a.x, (int)a.y, 2);
+    installExplosion(a);
+    snd::ev(snd::SFX_EXPLOSION);
 }
 // BLAST-рассылка (ZT 16294, зовётся think'ом взрыва на 2-м тике): радиус 4 кл, урон = ДИСТАНЦИЯ-FALLOFF
 // (0x400−dist врагу, 16−dist·4 игроку) → у центра убивает, на 4 кл — 0. Нокбэк = через hitEnemy (стаггер-отлёт).
-inline void blastAt(const Level& lvl, double x, double y, int f, const Camera& cam, int weaponId = -1) {
+void wakeBlastMarkers(const Level& lvl, int floor, double x, double y, const Camera& cam);
+inline void blastAt(Level& lvl, double x, double y, int f, const Camera& cam, int weaponId = -1) {
     // ЗT 9e1e: взрыв «ПРОЯВЛЯЕТ» латентных врагов у очага (спавн pending-маркеров в радиусе, БЕЗ LOS-гейта) —
     // чтобы дремлющий враг, ещё не видевший игрока и потому не инстанцированный, попал под урон ниже.
-    { auto& p = pendingSpawns();
-      for (size_t i = 0; i < p.size();) {
-          if (p[i].floor == f && std::abs(p[i].x + 0.5 - x) < 4.0 && std::abs(p[i].y + 0.5 - y) < 4.0 &&
-              spawnOneEnemy(lvl, f, p[i].x, p[i].y, p[i].ct)) {   // материализуем (state0 — НЕ авто-агро); провал alloc → маркер остаётся
-              p[i] = p.back(); p.pop_back();
-          } else ++i;
-      } }
+    wakeBlastMarkers(lvl, f, x, y, cam);
     for (auto& a : actors()) {                                   // ВРАГИ в радиусе 4 кл С LOS: урон (0x400−dist)/100 + отлёт (ZT 16294)
         if (!a.active || a.think != AT_ENEMY || a.floor != f) continue;
         double dd = gameDist(a.x - x, a.y - y);                 // октаг. дистанция от центра взрыва
         // LOS-гейт (ZT 166e8): взрыв НЕ бьёт сквозь стены. Фильтра по AI-состоянию НЕТ → дремлющий враг тоже гибнет.
         if (dd < 4.0 && enemyLOS(lvl, f, x, y, a.x, a.y)) {
-            int raw = (int)(1024.0 - dd * 256.0); int dmg = raw / 100; if (dmg < 1) dmg = 1; hitEnemy(a, dmg, x, y, raw, weaponId);
+            int raw = (int)(1024.0 - dd * 256.0);
+            hitEnemy(a, std::max(1, raw / 100), x, y, raw, weaponId,
+                     dd * 256 <= 128 ? HitContext::NearExplosion : HitContext::Normal);
         }
         // ⚠ НЕТ wake-агро на взрыв: в ZT (16294) звукового агро/алерта не существует (проверено дизасмом). Враги
         //   агрятся только по дистанции+LOS штатным AI; «проявление» латентных = грид-reveal выше, не бег на шум.
     }
     // ИГРОК: zdamage(dist)=16−dist·4; ⭐LOS-гейт (ZT 16294→165d8): сквозь стену игрока взрыв НЕ задевает.
     if (f == cam.floor && enemyLOS(lvl, f, x, y, cam.px, cam.py)) {
-        double dd = gameDist(cam.px - x, cam.py - y);
-        if (playerFighter() == 1) dd *= 2.0;                    // ⭐БОЕЦ 1 (демо): d0<<=1 → полурадиус/полуурон (162xx)
-        int dmg = zdamage(dd); if (dmg > 0) damagePlayer(dmg, cam.px, cam.py, x, y); }
+        const int scale = playerFighter() == 1 ? 2 : 1;
+        if (ztReleaseEffects()) {
+            const int distance = playerDistance(cam.px, cam.py, x, y) * scale;
+            if (distance < 1024)
+                damagePlayerAtDistance(distance, player().jumpY + player().crouchY, cam.px, cam.py, x, y);
+        } else {
+            damagePlayer(zdamage(gameDist(cam.px - x, cam.py - y) * scale), cam.px, cam.py, x, y);
+        }
+    }
     // ЦЕПНАЯ ДЕТОНАЦИЯ (ZT 16294 шлёт receive ВСЕМ актёрам; взрывчатка 13ad2: dist<0x200=2кл → 13dcc).
     // Каждое звено взрывается со своей задержкой +2 тика (pending blast) — цепь «бежит», как в игре.
     for (auto& a : actors()) {
@@ -1173,7 +1121,7 @@ inline void blastAt(const Level& lvl, double x, double y, int f, const Camera& c
         if (!chainable) continue;
         if (a.x == x && a.y == y) continue;                     // не сам очаг
         if (gameDist(a.x - x, a.y - y) >= 2.0) continue;        // ZT 0x200 = 2 кл
-        detonateActor(lvl, a, cam);                             // → pending-взрыв (+2 тика)
+        detonateActor(lvl, a);                                  // → pending-взрыв (+2 тика)
     }
     { auto& vc = alarmCams();                                   // ВЗРЫВ валит камеры-тревоги в радиусе (ZT 16294 → receive/hHit 15e4e = 1 хит)
       for (size_t i = 0; i < vc.size(); ++i)
@@ -1210,4 +1158,8 @@ inline void enemyPlayerStandoff(Actor& a, const Camera& cam, const Level& lvl) {
 }
 
 // ── THINK + рендер всех актёров (раз в кадр). cam — игрок (для AI). Наполняет worldFx (очередь спрайтов). ──
-void updateActors(const Level& lvl, const Camera& cam);   // тело в actors.cpp
+struct Inventory;
+void constrainPlayerInLift(Camera& cam, const Level& level);
+bool placePlayerDeathMarker(Level& level, const Camera& cam);
+// True when a live enemy became a corpse this tick (including effect corpses).
+bool updateActors(Level& lvl, const Camera& cam, Inventory* inv = nullptr);         // тело в actors.cpp

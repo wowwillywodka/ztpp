@@ -2,23 +2,168 @@
 // Референс: MAME-дамп VRAM (plane B @0xE000 = портрет+текст, plane A @0xC000 = DECEASED-панель для мёртвого).
 // Layout из VRAM-адресов ZT (sub_0c6934/c69b8): портрет @(8,8) 128×96; статы шрифтом 8×16 @x144 (имя/код/класс/рост/вес/дата,
 // шаг 16px); био 6 строк @x8 снизу (y104+). ВСЁ в native 320×224; fb reference = ×2 (640×448). Шрифт — фирменный ZtFontBig 8×16.
-// Подключается ПОСЛЕ FB, ui.hpp (drawTextBig/ZtFontBig), rom/gamedata.hpp.
 #pragma once
 #include "rom/gamedata.hpp"
+#include "ui.hpp"
 
 struct SelectState {
     int  cursor = 0;             // текущий боец 0..4 (ZT $FF1030)
     bool dead[5] = { false, false, false, false, false };  // DECEASED (порт: true=мёртв; ZT $FF28EC 0=мёртв)
     int  slideT = 0;             // таймер слайд-перехода (ZT c683c/c6896: 0x20=32 кадра, скролл +8/кадр)
-    int  slideDir = 0;           // направление слайда (+1 вправо/−1 влево)
+    int  slideCredit = 0;        // остаток при пересчёте миллисекунд в кадры развёртки
+    int  slideDir = 0;           // +1 к следующей карточке, -1 к предыдущей
     int  slidePrev = 0;          // индекс уезжающего бойца
     bool allDead() const { for (bool d : dead) if (!d) return false; return true; }
-    void move(int dir, int n) {  // ZT: смена бойца запускает слайд-переход
-        if (n <= 0) return;
-        slidePrev = cursor; cursor = (cursor + dir + n) % n; slideDir = dir; slideT = 32;   // 0x20 кадров
-    }
-    void tickSlide() { if (slideT > 0) --slideT; }
+    void move(int dir, int n);
+    void tickSlide(Build build, unsigned elapsedMs);
 };
+
+// ── Beyond Zero Tolerance June ────────────────────────────────────────────
+// 055682 and 064958 use their own VDP resources.  GameData keeps the decoded
+// Plane-A/Plane-B result, so this renderer deliberately does no layout, text,
+// colouring or framing of its own.
+inline void drawJunePage(FB& fb, const std::vector<uint32_t>& page, int nativeY) {
+    constexpr int K = 2, PAGE_W = 320, PAGE_H = 256, VISIBLE_H = 224;
+    if (page.size() != (size_t)PAGE_W * PAGE_H) return;
+    for (int y = 0; y < PAGE_H; ++y) {
+        const int dy = (y + nativeY) * K;
+        if (dy < 0 || dy >= VISIBLE_H * K) continue;
+        for (int x = 0; x < PAGE_W; ++x) {
+            const uint32_t c = page[(size_t)y * PAGE_W + x];
+            fb.put(x * K, dy, c); fb.put(x * K + 1, dy, c);
+            fb.put(x * K, dy + 1, c); fb.put(x * K + 1, dy + 1, c);
+        }
+    }
+}
+
+inline const std::vector<uint32_t>& juneSelectPage(const GameData& gd, int idx, bool dead) {
+    static const std::vector<uint32_t> empty;
+    const auto& pages = dead ? gd.juneSelectDeadPages : gd.juneSelectPages;
+    return (idx >= 0 && idx < (int)pages.size()) ? pages[(size_t)idx] : empty;
+}
+
+inline void drawJuneSelectScreen(FB& fb, const GameData& gd, const SelectState& st) {
+    constexpr int PAGE = 256;
+    fb.clear(0xFF000000u);
+    if (st.slideT > 0) {
+        // 64D34/64D8E wait for VBlank *before* writing the next VSRAM word.
+        // The just-written scroll therefore becomes visible on the following
+        // scanout.  The main loop decrements slideT before calling us, so the
+        // visible page is one 8-pixel VBlank behind that counter.
+        const int off = (31 - st.slideT) * 8;       // 0,8,...,240 across the 32 VBlanks
+        const int oldY = st.slideDir > 0 ? -off : off;
+        const int newY = st.slideDir > 0 ? PAGE - off : -PAGE + off;
+        drawJunePage(fb, juneSelectPage(gd, st.slidePrev, st.dead[st.slidePrev]), oldY);
+        drawJunePage(fb, juneSelectPage(gd, st.cursor, st.dead[st.cursor]), newY);
+    } else {
+        drawJunePage(fb, juneSelectPage(gd, st.cursor, st.dead[st.cursor]), 0);
+    }
+}
+
+inline void drawJuneTitleScreen(FB& fb, const GameData& gd, bool menuOn, int selection) {
+    fb.clear(0xFF000000u);
+    const auto& page = menuOn && !gd.juneTitleMenu.empty() ? gd.juneTitleMenu : gd.juneTitleBg;
+    if (page.size() != 320u * 224u) return;
+    for (int y = 0; y < 224; ++y) for (int x = 0; x < 320; ++x) {
+        const uint32_t c = page[(size_t)y * 320 + x];
+        fb.put(x * 2, y * 2, c); fb.put(x * 2 + 1, y * 2, c);
+        fb.put(x * 2, y * 2 + 1, c); fb.put(x * 2 + 1, y * 2 + 1, c);
+    }
+    // 5576E: the ROM's 16x8 SAT cursor is placed at native (168, 116/132).
+    if (menuOn && gd.juneTitleCursor.size() == 16u * 8u) {
+        const int cx = 168, cy = 116 + (selection & 1) * 16;
+        for (int y = 0; y < 8; ++y) for (int x = 0; x < 16; ++x) {
+            const uint32_t c = gd.juneTitleCursor[(size_t)y * 16 + x];
+            if ((c >> 24) == 0) continue;
+            fb.put((cx + x) * 2, (cy + y) * 2, c); fb.put((cx + x) * 2 + 1, (cy + y) * 2, c);
+            fb.put((cx + x) * 2, (cy + y) * 2 + 1, c); fb.put((cx + x) * 2 + 1, (cy + y) * 2 + 1, c);
+        }
+    }
+}
+
+inline void drawJuneOptionsText(FB& fb, const GameData& gd, int nx, int ny, const char* text) {
+    if (gd.juneOptionsGlyphs.size() != (size_t)96 * 8 * 16) return;
+    for (int i = 0; text[i]; ++i) {
+        const int glyph = (unsigned char)text[i] - 0x20;
+        if (glyph < 0 || glyph >= 96) continue;
+        const uint32_t* pixels = &gd.juneOptionsGlyphs[(size_t)glyph * 128];
+        for (int y = 0; y < 16; ++y) for (int x = 0; x < 8; ++x) {
+            const uint32_t c = pixels[y * 8 + x];
+            if (!(c >> 24)) continue;
+            const int dx = (nx + i * 8 + x) * 2, dy = (ny + y) * 2;
+            fb.put(dx, dy, c); fb.put(dx + 1, dy, c);
+            fb.put(dx, dy + 1, c); fb.put(dx + 1, dy + 1, c);
+        }
+    }
+}
+
+inline void drawJuneOptionsScreen(FB& fb, const GameData& gd, int selection,
+                                  bool twoPlayers, bool music, bool voice, int soundTest) {
+    fb.clear(0xFF000000u);
+    if (gd.juneOptionsBg.size() != 320u * 224u) return;
+    for (int y = 0; y < 224; ++y) for (int x = 0; x < 320; ++x) {
+        const uint32_t c = gd.juneOptionsBg[(size_t)y * 320 + x];
+        fb.put(x * 2, y * 2, c); fb.put(x * 2 + 1, y * 2, c);
+        fb.put(x * 2, y * 2 + 1, c); fb.put(x * 2 + 1, y * 2 + 1, c);
+    }
+    // A90F4 writes the power-on RAM values; A91B8 later overwrites precisely
+    // these same destinations.  Values below therefore use the original
+    // 64FAA glyph images, not a port UI font.
+    drawJuneOptionsText(fb, gd, 160, 48, "_________");
+    drawJuneOptionsText(fb, gd, 152, 64, twoPlayers ? "Two (via Cable)" : "One");
+    drawJuneOptionsText(fb, gd, 136, 80, music ? "On " : "Off");
+    drawJuneOptionsText(fb, gd, 136, 96, voice ? "On " : "Off");
+    char hex[3]; static constexpr char digits[] = "0123456789ABCDEF";
+    const int id = soundTest & 0xFF;
+    hex[0] = digits[id >> 4]; hex[1] = digits[id & 15]; hex[2] = 0;
+    drawJuneOptionsText(fb, gd, 176, 112, hex);
+
+    if (gd.juneOptionsCursor.size() == 16u * 8u) {
+        selection = selection < 0 ? 0 : (selection > 5 ? 5 : selection);
+        const int cx = 56, cy = selection == 5 ? 148 : 52 + selection * 16;
+        for (int y = 0; y < 8; ++y) for (int x = 0; x < 16; ++x) {
+            const uint32_t c = gd.juneOptionsCursor[(size_t)y * 16 + x];
+            if (!(c >> 24)) continue;
+            fb.put((cx + x) * 2, (cy + y) * 2, c); fb.put((cx + x) * 2 + 1, (cy + y) * 2, c);
+            fb.put((cx + x) * 2, (cy + y) * 2 + 1, c); fb.put((cx + x) * 2 + 1, (cy + y) * 2 + 1, c);
+        }
+    }
+}
+
+// The 696EE handlers scroll Plane A while Plane B stays fixed.  planeStage is
+// the number of already emitted 0x25-byte records; scroll is the exact 1C3FE
+// VSRAM value (the typewriter counter, not a port-side animation).
+// 68FC8 shifts Plane A horizontally by $140 in scanlines 0..24 and 201..255.
+// That hides the first, top-side pass of a record before its wrapped copy
+// enters the visible picture from below.
+inline void drawJuneTypewriterScreen(FB& fb, const JuneTypewriterScreen& screen,
+                                     int planeStage, int scroll) {
+    fb.clear(0xFF000000u);
+    if (screen.background.size() != 320u * 224u || screen.planeStages.empty()) return;
+    int s = planeStage;
+    if (s < 0) s = 0;
+    if (s >= (int)screen.planeStages.size()) s = (int)screen.planeStages.size() - 1;
+    const auto& plane = screen.planeStages[(size_t)s];
+    if (plane.size() != 320u * 512u) return;
+    scroll &= 0x1FF;
+    for (int y = 0; y < 224; ++y) for (int x = 0; x < 320; ++x) {
+        uint32_t c = screen.background[(size_t)y * 320 + x];
+        // Plane A was cleared before 696EE, so the $140 horizontal shift
+        // selects an empty part of its 128-cell map in these two bands.
+        if (y > 0x18 && y <= 0xC8) {
+            const uint32_t a = plane[(size_t)((y + scroll) & 0x1FF) * 320 + x];
+            if (a >> 24) c = a;
+        }
+        fb.put(x * 2, y * 2, c); fb.put(x * 2 + 1, y * 2, c);
+        fb.put(x * 2, y * 2 + 1, c); fb.put(x * 2 + 1, y * 2 + 1, c);
+    }
+}
+
+inline void drawJuneGameOverScreen(FB& fb, const GameData& gd, int episode,
+                                   int planeStage, int scroll = 0) {
+    if (episode < 0 || episode >= (int)gd.juneGameOver.size()) { fb.clear(0xFF000000u); return; }
+    drawJuneTypewriterScreen(fb, gd.juneGameOver[(size_t)episode], planeStage, scroll);
+}
 
 // Текст фирменным шрифтом экрана выбора (8×16, родная сине-белая палитра). Позиции в native, масштаб K.
 // Билды без вскрытого SelFont (ZTU): фолбэк на 8×8-шрифт UI (тёмно-синий, по центру строки 8×16).
@@ -39,74 +184,4 @@ inline void drawSelText(FB& fb, const SelFont& fnt, int nx, int ny, const std::s
     }
 }
 
-// Отрисовать ОДНОГО бойца (портрет+статы+био+DECEASED) со сдвигом по Y (native px). K = масштаб. clipT/clipB = границы fb-Y.
-inline void drawFighterCard(FB& fb, const GameData& gd, int idx, bool isDead, int nyoff, int K, int clipT, int clipB) {
-    if (idx < 0 || idx >= (int)gd.fighters.size()) return;
-    const FighterCard& f = gd.fighters[idx];
-    auto putc = [&](int fx, int fy, uint32_t c) { if (fy >= clipT && fy < clipB) fb.put(fx, fy, c); };
-    // ПОРТРЕТ @ native (8,8) + верт.сдвиг
-    const int pw = f.pw > 0 ? f.pw : 128, ph = f.ph > 0 ? f.ph : 96;
-    if (!f.portrait.empty())
-        for (int y = 0; y < ph * K; ++y) for (int x = 0; x < pw * K; ++x)
-            putc(8 * K + x, (8 + nyoff) * K + y, f.portrait[(size_t)(y / K) * pw + (x / K)]);
-    // СТАТЫ + БИО фирменным шрифтом
-    auto T = [&](int nx, int ny, const std::string& s) {
-        if (!gd.selFont.have) {           // билд без SelFont (ZTU): фолбэк 8×8 UI-шрифтом с тем же клипом
-            int px = nx * K, base = (ny + nyoff + 4) * K;
-            for (char chc : s) { unsigned char uc = (unsigned char)chc; if (uc < 32 || uc > 127) uc = '?';
-                const uint8_t* g8 = FONT8X8[uc - 32];
-                for (int r = 0; r < 8; ++r) for (int c = 0; c < 8; ++c) if (g8[r] & (1 << c))
-                    for (int sy = 0; sy < K; ++sy) for (int sx = 0; sx < K; ++sx)
-                        putc(px + c * K + sx, base + r * K + sy, 0xFF20386Cu);
-                px += 8 * K; }
-            return;
-        }
-        int px = nx * K, base = (ny + nyoff) * K;
-        for (char chc : s) { int e = (unsigned char)chc - 0x20;
-            if (e >= 0 && e < 96) { const uint32_t* g = gd.selFont.glyph[e];
-                for (int r = 0; r < 16; ++r) for (int c = 0; c < 8; ++c) { uint32_t col = g[r * 8 + c]; if (!(col >> 24)) continue;
-                    for (int sy = 0; sy < K; ++sy) for (int sx = 0; sx < K; ++sx) putc(px + c * K + sx, base + r * K + sy, col); } }
-            px += 8 * K; }
-    };
-    T(144,  8, f.name);   T(144, 24, f.code);  T(144, 40, f.cls);
-    T(144, 56, f.height); T(144, 72, f.weight); T(144, 88, f.dob);
-    for (int b = 0; b < 6; ++b) if (!f.bio[b].empty()) T(8, 104 + b * 16, f.bio[b]);
-    // DECEASED-панель поверх (ZT c6a16, native-позиция bbox + верт.сдвиг)
-    if (isDead && !gd.deceasedGfx.empty() && gd.deceasedW > 0) {
-        int bx = gd.deceasedX, by = gd.deceasedY + nyoff;
-        for (int y = 0; y < gd.deceasedH; ++y) for (int x = 0; x < gd.deceasedW; ++x) {
-            uint32_t c = gd.deceasedGfx[(size_t)y * gd.deceasedW + x]; if (!(c >> 24)) continue;
-            for (int sy = 0; sy < K; ++sy) for (int sx = 0; sx < K; ++sx) putc((bx + x) * K + sx, (by + y) * K + sy, c);
-        }
-    }
-    // СПРАЙТЫ (ZT: часть страницы бойца — СКРОЛЛЯТСЯ вместе с ним через nyoff): стрелка↑ @(288,39), push @(284,91), стрелка↓ @(288,143).
-    auto spr = [&](const std::vector<uint32_t>& s, int w, int h, int nx, int ny, bool vf) {
-        if (s.empty()) return;
-        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
-            uint32_t c = s[(size_t)(vf ? (h - 1 - y) : y) * w + x]; if (!(c >> 24)) continue;
-            for (int sy = 0; sy < K; ++sy) for (int sx = 0; sx < K; ++sx) putc((nx + x) * K + sx, (ny + nyoff + y) * K + sy, c);
-        }
-    };
-    spr(gd.selArrow, 24, 32, 288, 39,  false);
-    spr(gd.selPush,  32, 32, 284, 91,  false);
-    spr(gd.selArrow, 24, 32, 288, 143, true);
-}
-
-// ── РЕНДЕР экрана выбора: ТОЧНЫЙ layout оригинала + вертик.слайд + спрайты (стрелки/push-start) + белый фон. ──
-inline void drawSelectScreen(FB& fb, const GameData& gd, const SelectState& st) {
-    const int K = 2;                                                     // native 320×224 → fb 640×448
-    // ФОН = backdrop CRAM[0] (светло-серый, как оригинал; НЕ чёрный).
-    for (int y = 0; y < 224 * K; ++y) for (int x = 0; x < FBW; ++x) fb.px[(size_t)y * FBW + x] = gd.selBg;
-    for (int y = 224 * K; y < FBH; ++y) for (int x = 0; x < FBW; ++x) fb.px[(size_t)y * FBW + x] = 0xFF000000u;
-    if (gd.fighters.empty()) { drawSelText(fb, gd.selFont, 90, 100, "NO FIGHTER DATA", K); return; }
-    const int SCR = 224;                                                 // высота экрана (native) — дистанция верт.слайда
-    if (st.slideT > 0) {
-        int off = (32 - st.slideT) * SCR / 32;                           // 0→SCR
-        int newFrom = st.slideDir > 0 ? SCR - off : -SCR + off;
-        int oldTo   = st.slideDir > 0 ? -off : off;
-        drawFighterCard(fb, gd, st.slidePrev, st.dead[st.slidePrev], oldTo,   K, 0, 224 * K);
-        drawFighterCard(fb, gd, st.cursor,    st.dead[st.cursor],    newFrom, K, 0, 224 * K);
-    } else {
-        drawFighterCard(fb, gd, st.cursor, st.dead[st.cursor], 0, K, 0, 224 * K);
-    }
-}
+void drawSelectScreen(FB& fb, const GameData& gd, const SelectState& state, int step = 6, bool out = false);

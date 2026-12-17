@@ -23,6 +23,7 @@
 struct WallAnim {
     uint16_t meta   = 0;                                    // метатекстура (для справки/отладки)
     uint8_t  period = 1;                                    // игр.кадров между сменой кадра
+    uint8_t initialCountdown = 1;
     size_t   addr   = 0;                                    // адрес записи в ROM (отладка)
     std::vector<std::vector<std::pair<uint16_t,uint16_t>>> frames;  // [кадр] → [(texdef_off, тайл)]
 };
@@ -53,6 +54,10 @@ struct Level {
             if (t.fl == floor && t.x == cx && t.y == cy) return &t;
         return nullptr;
     }
+    // June ep.3 has a second table immediately after the lift table.  It is the route for
+    // the moving train: {line, floor, facing(1..4), anchor-x, anchor-y}, prefixed by count.
+    struct TrainStop { uint8_t line, fl, dir, x, y; };
+    std::vector<TrainStop> trainStopsT;
     std::vector<WallAnim> wallAnims;    // анимации стен эпизода (см. parseWallAnims)
 
     bool valid() const { return ok; }

@@ -132,9 +132,8 @@ inline bool doorIsHoriz(uint8_t ct)    { return cellIcon(ct) == 6 || ct == 0x83;
 #include <unordered_set>
 #include <vector>
 inline std::unordered_map<int, double>& doorMap() { static std::unordered_map<int, double> m; return m; }
-// ⭐УДЕРЖАНИЕ ДВЕРИ АКТЁРОМ [ROM b3ae-b3d4]: b35c держит/открывает дверь, пока в её клетке актёр с бит4
-// (живой враг; смерть чистит бит4 andi #$ff2f @184fa/189fa/15662 → ТРУП дверь НЕ держит). Порт: враги
-// помечают дверные клетки сюда (openDoorsAtEnemies), rcUpdateDoors читает как «кто-то в клетке».
+// Doorway occupancy for this tick. In Rev A even enemies that cannot
+// initiate an opening can keep an already moving door open ($B3B4).
 inline std::unordered_set<int>& doorHoldSet() { static std::unordered_set<int> s; return s; }
 // ⭐СТРИД КЛЕТОЧНЫХ КЛЮЧЕЙ (doorKey/pickKey/огни): ZT/ZTU = 32 (формула прежняя, сейвы совместимы);
 // June — этажи до 80 клеток → 128 (ставит loadGameDataFromRom; сейвы June в своём профиле).
@@ -143,12 +142,24 @@ inline int    cellKey(int f, int x, int y) { const int s = cellKeyStride(); retu
 inline int    doorKey(int f, int x, int y) { return cellKey(f, x, y); }
 inline double doorOpen(int f, int x, int y) { auto& m = doorMap(); auto it = m.find(doorKey(f, x, y)); return it == m.end() ? 0.0 : it->second; }
 
+// Rev A changes 6/7 to walkable $2D/$2E at the first positive phase.
+// The port keeps the original map tile and stores that phase separately.
+inline bool doorBlocksTrace(int floor, int x, int y) {
+    const double phase = doorOpen(floor, x, y);
+    return ztReleaseEffects() ? phase <= 0 : phase < 0.4;
+}
+
 // ── РАЗРУШАЕМЫЕ/СЕКРЕТ-СТЕНЫ (ZT walls_destruct: b130/b168 разруш., a6bc секрет/пуле-метка) ──
-//   0x06/0x83 гориз → обломки 0x2D → пусто; 0x07/0x84 верт → 0x2E → пусто;
-//   0x79/7B/7D/7F секрет/пуле-метка → перманентно celltype+1 (смена текстуры, остаётся стеной).
+//   0x06/0x83 гориз → обломки 0x2D → пусто; 0x07/0x84 верт → 0x2E → пусто.
+//   0x79/7B/7D/7F переходят в celltype+1. В картах BZT June целевых 0x7A/7C/7E/80
+//   нет: remap-таблица возвращает cell-ID 0, поэтому простреливаемая стена исчезает сразу.
 inline bool wallIsSecret(uint8_t ct)    { return ct == 0x79 || ct == 0x7B || ct == 0x7D || ct == 0x7F; }
 inline bool wallIsBreakable(uint8_t ct) { return ct == 0x06 || ct == 0x07 || ct == 0x83 || ct == 0x84; }
 inline bool wallIsDestructible(uint8_t ct) { return wallIsSecret(ct) || wallIsBreakable(ct); }
+// sub_9CFC: обычный выстрел запускает отдельный короткий луч — 9 шагов по 1/4 клетки.
+// Он ломает только 0x79/0x7B/0x7F; 0x7D меняется исключительно взрывом (a6bc).
+inline bool wallIsShootable(uint8_t ct) { return ct == 0x79 || ct == 0x7B || ct == 0x7F; }
+inline constexpr double SHOOTABLE_WALL_RANGE = 2.25;
 // Очередь разрушения: копим запросы в const-контексте (луч/взрыв), применяем к мутируемому Level в гл.цикле.
 struct DestructReq { int floor, x, y; };
 inline std::vector<DestructReq>& destructQueue() { static std::vector<DestructReq> q; return q; }
@@ -214,27 +225,19 @@ static const uint8_t ENEMY_BLOCK[256] = {
 };
 inline bool enemyBlocksCell(uint8_t ct) { return ENEMY_BLOCK[ct] != 0; }
 
-// Коллизия для ВРАГОВ (enemy-LUT @0x14858). Двери (0x06/07): враги ОТКРЫВАЮТ их (jsr b1c4/b202 из 5
-// think-хендлеров 0x18d2c/191c8/19bd6/1a4b6/1b226, звук 0x67), апдейтер b35c держит открытой пока в
-// клетке актёр с bit4. Вариант БЕЗ контекста двери (пробы): закрытая дверь = препятствие.
+// Коллизия для врагов. Вариант без контекста двери (пробы): закрытая дверь = препятствие.
 inline bool cellBlockedForEnemy(uint8_t ct, double fx, double fy) {
     (void)fx; (void)fy;
     return enemyBlocksCell(ct);                 // LUT (двери 06/07 тоже =1 = препятствие)
 }
-// Вариант ДЛЯ ДВИЖЕНИЯ (знает клетку). canOpen: только 5 дверь-открывающих типов врагов
-// (Sgt 0x29/FH-SF 0x69/Boss1 0x67/Boss2 0x6B/Boss3 0x6A, ZT b1c4/b202). Прочие (FH/Imp/Hydaca/Revenant/Dog)
-// двери НЕ открывают — закрытая дверь их БЛОКИРУЕТ (проходят лишь уже открытую). corpse/стаггер → canOpen=false.
-// ⭐ROM 18c90-18d76 [VERIFIED 2026-07-28]: опенер с дверью в ПОЛУКЛЕТКЕ по ходу (pos+vel·8, lsl #3)
-// ПЕРЕМЕЩАЕТСЯ В КЛЕТКУ двери (18d0c/18d42), создаёт запись b1c4/b202 (+0x67 d740) и, стоя в клетке,
-// ДЕРЖИТ её открытой (b3ae) — створка анимируется под ним. Порт: опенеру дверь НЕ преграда — он входит
-// в клетку движением, а openDoorsAtEnemies создаёт запись + звук ОДИН раз. Прежний вариант толкал фазу
-// здесь (+0.20/тик) и конкурировал с закрытием rcUpdateDoors (−0.25/тик, враг не в клетке) — фаза
-// дребезжала у нуля → «зацикленный звук двери» (юзер: Sgt/FH-SF упёрся в дверь).
+// Вариант для движения (знает клетку). canOpen используется исключительно старыми
+// типами ZT/ZTU; все BZT June-враги передают false и проходят только уже открытую дверь.
 inline bool enemyBlockedAt(uint8_t ct, int f, int cx, int cy, double fx, double fy, bool canOpen = false) {
     (void)fx; (void)fy;
     if (cellIsDoor(ct)) {
-        if (canOpen) return false;               // опенер входит в дверную клетку (ROM: телепорт в клетку + запись)
-        return doorOpen(f, cx, cy) < 0.4;        // закрытая (<0.4) блокирует НЕ-опенеров; открытую проходят все
+        if (canOpen) return false;
+        // $B1C4/$B202 immediately replace 6/7 by walkable $2D/$2E.
+        return doorBlocksTrace(f, cx, cy);
     }
     return enemyBlocksCell(ct);                  // enemy-LUT (НЕ полуплоскость игрока)
 }

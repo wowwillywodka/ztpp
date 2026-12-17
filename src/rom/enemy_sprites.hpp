@@ -6,49 +6,55 @@
 #include "gfx.hpp"
 #include "../tuning.hpp"   // juneEnemies() (June-ветка enemyGfxSlot)
 #include <vector>
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
 
-// Кадр 0x26 б, тайл 32×32 col-major. idx = сырые пал.индексы 0..15 (для CLUT-шейда спрайтов как стены).
-struct EnemySprite { int w = 0, h = 0, drawW = 0, drawH = 0; std::vector<uint32_t> argb; std::vector<uint8_t> idx; bool ok = false; };
-// КАДРЫ ХОДЬБЫ (front, dir0) по слоту enemyGfxSlot (0..9) — совместимость; = g_enemyAnim[slot].walk[0].
+struct Camera;
+struct EnemyProjection {
+    int forward = 0; // 1024 units per cell. Zero means rejected by $1329A.
+    int offset = 0;  // signed byte columns from the viewport centre
+    int dx = 0, dy = 0; // relative to the render eye in 8.8 coordinates
+};
+EnemyProjection projectMapObject(const Camera& eye, double x, double y);
+EnemyProjection projectEnemy(const Camera& eye, double x, double y);
+
+// $F104 can carry into byte 32 of a column on the last visible scanline.
+// Store that byte explicitly, including the ROM byte following the last column.
+struct EnemyTile { uint8_t pairs[33][16]{}; };
+struct EnemySprite {
+    int w = 0, h = 0, drawW = 0, drawH = 0;
+    uint8_t anchorX = 1, anchorY = 2;
+    std::vector<uint32_t> argb;
+    std::vector<EnemyTile> tiles;
+    bool ok = false;
+};
+// КАДРЫ ХОДЬБЫ (front, dir0) по слоту enemyGfxSlot (0..9) — совместимость; = g_enemyAnim[slot].frames(0).
 inline std::vector<EnemySprite> g_enemyWalk[16];
 
 // ── НАБОР АНИМАЦИЙ ВРАГА (draw-селекторы objdef+0x1c → таблица 0x1690E): ходьба по НАПРАВЛЕНИЯМ +
 //    стрельба/удар + смерть. Направление по углу facing(скорость)↔игрок (ZT 0x1BA08). hflip запечён. ──
 struct EnemyAnimSet {
-    std::vector<EnemySprite> walk[6];            // anim ходьбы: до 6 направлений
-    int walkDirs = 1;
-    std::vector<EnemySprite> walkB[6];           // ВТОРАЯ вариация ходьбы (FH anim9)
-    int walkBDirs = 0;
-    bool hasVariant = false;                      // есть ли 2-я вариация (per-actor выбор по Actor::variant)
-    std::vector<EnemySprite> fire, hit, death;   // стрельба/удар, стаггер, смерть (dir0 — фолбэк)
-    std::vector<EnemySprite> fireD[6], hitD[6];  // ⭐directional огонь/стаггер (ROM 1ba04 крутит ВИДЫ у ЛЮБОГО кадра)
-    int fireDirs = 0, hitDirs = 0;
-    std::vector<EnemySprite> juneStagA, juneStagB;       // BZT weapon D / weapon B special-stagger
-    std::vector<EnemySprite> juneStagAD[6], juneStagBD[6];
-    int juneStagADirs = 0, juneStagBDirs = 0;
-    std::vector<EnemySprite> juneCorpse;                 // BZT: final static corpse pose, after CB→CC death transition
-    std::vector<EnemySprite> fire2;               // 2-я БОЕВАЯ поза (Dog прыжок/Boss1 выстрел/Boss3 дальний/Boss2 удар/Sgt·FH-SF бросок); пусто=нет
-    std::vector<EnemySprite> climb;               // Hydaca: ВЕРТИКАЛЬНЫЙ спрайт лазанья по стене (32×64) = a1 (падение вниз)
-    std::vector<EnemySprite> climbDir[6];         // Hydaca: 6 directional вертик. поз лазанья
-    std::vector<EnemySprite> fallUp;              // Hydaca: a8 = падение ВВЕРХ / срыв (ZT draw state2 $2e>0)
-    std::vector<EnemySprite> fallDead;            // Hydaca: a10 = падение МЁРТВОЙ (ZT draw state2 HP<0)
-    std::vector<EnemySprite> morph;               // Sgt: a6 = МОРФ в FH-SF (ZT 1b628: суб=($35+1)>>1 кламп4 — 5 ступеней)
-    std::vector<EnemySprite> revFall[4];          // Revenant: СМЕРТЕЛЬНОЕ ПАДЕНИЕ (ZT draw 1adfe, HP<0: a8→a4→a6→a5 по $35)
-    std::vector<EnemySprite> pretendLie;          // Boss3: a10 = притворство, лежит смирно (ZT 1a752 $35<5)
-    std::vector<EnemySprite> pretendJerkA;        // Boss3: a7 = притворство-дёрг (15/16 тиков; ZT 1a7dc rnd&0xf!=0)
-    std::vector<EnemySprite> pretendJerkB;        // Boss3: a8 = притворство-дёрг альт (1/16)
-    int climbDirs = 0;
+    // animations[ROM index][direction] points to a shared list of frame descriptors.
+    std::vector<std::vector<size_t>> animations;
+    std::vector<std::vector<EnemySprite>> views;
+    int directions(int animation) const {
+        return (unsigned)animation < animations.size() ? (int)animations[animation].size() : 0;
+    }
+    const std::vector<EnemySprite>& frames(int animation, int dir = 0) const {
+        static const std::vector<EnemySprite> empty;
+        if ((unsigned)dir >= (unsigned)directions(animation)) return empty;
+        return views[animations[animation][dir]];
+    }
     bool ok = false;
 };
 inline EnemyAnimSet g_enemyAnim[16];
 inline EnemyAnimSet g_enemyAnimVar2[16];          // полный альт-набор по слоту (FH вар2); .ok=false если нет
 // ⭐BURNT REMAINS (ZT 0x1b8d8 → спрайт-банк 0x1cb96a, draw 1b952): труп СПАЛЁННОГО огнём врага = отдельный анимированный
 // спрайт (1×1 тайл, 4 кадра: 0/1 мерцание, 3 простреленный). Заменяет обычный труп у горючих врагов (НЕ роботов-camera).
-inline std::vector<EnemySprite> g_burntRemains;   // 4 кадра burnt-remains (пусто если не декодирован)
+inline std::vector<EnemySprite> g_burntRemains;   // 5 кадров burnt-remains (пусто если не декодирован)
 
-// ВЫБОР НАПРАВЛЕНИЯ — ТОЧНО ПО ZT 0x1ba2a: U=(self−player), V=скорость(facing); d3=256·cos∠(U,V); cross=U×V.
+// Направление для June и спящих маркеров: U=(self−player), V=скорость(facing); d3=256·cos∠(U,V); cross=U×V.
 //   ПРИБЛИЖЕНИЕ (V≈к игроку = −U) → d3≈−256 → **dir0 = ФРОНТ**. Бегство → d3≈+256 → dir1=спина.
 inline int enemyDirIndex(double vx, double vy, double rx, double ry, int dirCount) {
     if (dirCount <= 1) return 0;
@@ -58,7 +64,7 @@ inline int enemyDirIndex(double vx, double vy, double rx, double ry, int dirCoun
     double dot = ux * vx + uy * vy;                       // (self−player)·V
     if (dirCount == 2) return (dot >= 0) ? 1 : 0;         // ZT d7==2: dot≥0 (бегство)→dir1, иначе dir0(фронт)
     double d3 = 256.0 * dot / (ul * vl + 1e-6);           // 256·cos∠(U,V)
-    // ⭐cross = ROM d4 (1ba9e): (posY−camY)·velX − (posX−camX)·velY = uy·vx − ux·vy. БЫЛО ux·vy−uy·vx = −d4 → лево/право
+    // cross = ROM d4 (1ba9e): (posY−camY)·velX − (posX−camX)·velY = uy·vx − ux·vy. БЫЛО ux·vy−uy·vx = −d4 → лево/право
     // виды (dir2/3, dir4/5) ЗЕРКАЛИЛИСЬ (Revenant вбок смотрел не туда = «задом»). Теперь знак как в ROM.
     double cross = uy * vx - ux * vy;
     if (dirCount == 4) {                                  // ZT d7==4
@@ -71,6 +77,30 @@ inline int enemyDirIndex(double vx, double vy, double rx, double ry, int dirCoun
     if (d3 >= -0x5A) return (cross < 0) ? 2 : 3;          // бок (−90..155)
     return (cross < 0) ? 4 : 5;                           // боко-фронт (−200..−90)
 }
+// $1BA2A: two signed integer divisions, both normalized by OctagonalDistance + 1.
+inline int enemyOctagonal(int x, int y) {
+    x = std::abs(x); y = std::abs(y);
+    return std::max(x, y) + std::min(x, y) / 2;
+}
+inline int ztEnemyView(int x, int y, int vx, int vy, int directions) {
+    if (directions <= 1) return 0;
+    const int dot = x * vx + y * vy;
+    if (directions == 2) return dot >= 0 ? 1 : 0;
+    const int projection = (dot / (enemyOctagonal(x, y) + 1)) * 256 / (enemyOctagonal(vx, vy) + 1);
+    if (projection >= (directions == 8 ? 200 : 155)) return 1;
+    if (projection <= (directions == 4 ? -155 : -200)) return 0;
+    const int side = y * vx - x * vy < 0 ? 0 : 1;
+    if (directions != 4 && projection < -90) return 4 + side;
+    if (directions == 8 && projection > 90) return 6 + side;
+    return 2 + side;
+}
+
+struct JuneEnemyAnimations { int fire, hit, staggerA, staggerB, death, corpse; };
+inline constexpr JuneEnemyAnimations JUNE_ANIMATIONS[] = {
+    {1,2,5,6,4,3}, {2,7,6,3,5,4}, {1,6,4,4,3,2}, {1,6,4,4,3,2}, {1,6,4,4,3,2}
+};
+inline constexpr uint8_t ZT_CORPSE_ANIMATION[] = {11,4,6,9,7,6,6,4,9,4};
+
 // celltype → слот (порядок: Sgt/FH/Imp/Hydaca/Revenant/Boss1/dog/FH-SF/Boss3/Boss2).
 inline int enemyGfxSlot(uint8_t ct) {
     // ⭐June [VERIFIED рендер-таблица @0x8A20]: 5 типов; Man покрывает ct 09/27/66/68/69/6A.
@@ -102,6 +132,10 @@ struct SpriteClut {
     uint8_t band[12][256] = {};
     bool ok = false;
     void load(const Rom& rom, size_t base = 0x10d1be);   // enemy_sprites.cpp; ZTU 0xDEB66 (контент бит-в-бит)
+    // BZT June keeps the same 12×256-byte sprite remap in every episode descriptor.
+    // Unlike ZT it is switched together with the episode palette, so the renderer must be
+    // able to replace an already loaded table without decoding all enemy frames again.
+    void set(const std::vector<uint8_t>& src);
 };
 inline SpriteClut& g_spriteClut() { static SpriteClut c; return c; }
 
@@ -110,4 +144,4 @@ inline SpriteClut& g_spriteClut() { static SpriteClut c; return c; }
 // bztFmt: формат кадра BZT (June/July) — стрид 0x36, тайлы СЛОВАМИ @+0x16+row*8+col*2 (ZT: 0x26, байты, row*4+col).
 void decodeEnemySprites(const Rom& rom, const Palette& pal,
                         const size_t* gfx = nullptr, size_t altFH = 0x1C258A, size_t clutBase = 0x10d1be,
-                        bool bztFmt = false);
+                        bool bztFmt = false, size_t burntBank = 0x1cb96a);

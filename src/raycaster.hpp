@@ -5,11 +5,14 @@
 // со «скомпилированным» колоночным скейлером, render3d.asm). Классификация клеток и декод
 // текстур — по канону ztextractor (см. cells.hpp, gfx.hpp::decodeTile, _build_metatexture).
 #pragma once
+#include "effect_sprite.hpp"
+#include "smooth_sprite.hpp"
+#include "transit_view.hpp"
 #include "rom.hpp"
 #include "gfx.hpp"
 #include "level.hpp"
 #include "cells.hpp"
-#include "background_fx.hpp"   // рантайм-хелперы фона (bgSample/bgGradient/activeBg); Panorama — транзитивно из rom/background.hpp
+#include "background_fx.hpp"   // PanoramaView, bgGradient, activeBg
 #include "gamedata.hpp"          // GameData/WallBank (ЭТАП 0: данные, не Rom+адреса)
 #include <cmath>
 #include <cstdint>
@@ -22,44 +25,10 @@ static const uint16_t DOOR_METATEX = 18; // канонич. метатексту
 // ── ДВЕРИ: открытие при ВСТАВАНИИ НА ЯЧЕЙКУ двери (как ZT step-on b202: наступил на клетку ct6/7 →
 // дверь в список открытия). НЕ «перед дверью» — именно НА её клетке. Створки разъезжаются (раздвижные),
 // проходимы. Закрываются (анимация) когда игрок сошёл с клетки. doorMap/doorOpen/doorKey — в cells.hpp. ──
-// Возвращает true на ФРОНТАХ звука двери (caller играет SFX_DOOR=0x67): начало ОТКРЫТИЯ (ROM b2f2)
-// И момент ПОЛНОГО ЗАКРЫТИЯ (ROM b3f4: фаза дошла до 0 → тот же звук 0x67 — «щелчок»; VERIFIED 2026-07-24).
-inline bool   rcUpdateDoors(int floor, double px, double py, const Level& lvl) {
-    // ⭐ROM-модель b35c [сверка 2026-07-28]: ГЛОБАЛЬНЫЙ список активных дверей (не бокс вокруг игрока!).
-    // На тик по каждой записи: «кто-то в клетке» (игрок b37c-b3a6 ИЛИ живой актёр с бит4 b3ae-b3d4) →
-    // фаза +0x20 (кап 0x80), никого → −0x20; фаза 0 → звук 0x67 + запись снимается. Запись СОЗДАЁТ
-    // step-on игрока (b25e/b29a, звук 0x67 @b2f2) или враг (b1c4 + свой 0x67 в AI-сайте). ТРУП дверь
-    // НЕ держит: смерть чистит бит4 (andi #$ff2f @184fa/189fa/15662) — дверь закрывается сквозь труп.
-    auto& m = doorMap();
-    // смена этажа → ЗАКРЫТЬ ВСЕ активные двери сразу, БЕЗ звука (ROM b48a: хвост b35c при смене этажа)
-    { static int lastFloor = -1;
-      if (floor != lastFloor) { if (lastFloor >= 0) m.clear(); lastFloor = floor; } }
-    const int cx = (int)px, cy = (int)py;
-    bool sndEdge = false;
-    const int pk = (cx >= 0 && cy >= 0 && cx < lvl.W && cy < lvl.H &&
-                    cellIsDoor(lvl.cellType(floor, cx, cy))) ? doorKey(floor, cx, cy) : -1;
-    // 1) создание записи step-on'ом игрока (b25e/b29a): встал на клетку двери, записи нет →
-    //    стартовая фаза 0x20/0x80 = 0.25 (b25e: `move.w #$20,(a3)+`) + звук 0x67 (b2f2)
-    if (pk >= 0 && (!m.count(pk) || m[pk] <= 0.0)) { m[pk] = 0.25; sndEdge = true; }
-    // 2) обновление ВСЕХ активных записей (b360-цикл)
-    for (auto it = m.begin(); it != m.end(); ) {
-        const int k = it->first;
-        bool held = (k == pk) || doorHoldSet().count(k) != 0;
-        double prev = it->second;
-        if (!held && prev <= 0.0) { it = m.erase(it); continue; }   // зомби-запись (фаза 0, напр. из .sav) — снять БЕЗ звука
-        double o = prev + (held ? 0.25 : -0.25) * simDt();   // ⭐b420/b3dc: ±0x20/тик из 0x80 — открытие И закрытие одной скоростью
-        if (o > 1) o = 1;
-        if (!held && prev > 0.0 && o <= 0.0) {               // фаза дошла до 0 → «щелчок» 0x67 (b3f4) + снять запись (b43c)
-            sndEdge = true;
-            it = m.erase(it);
-            continue;
-        }
-        it->second = (o < 0) ? 0.0 : o;
-        ++it;
-    }
-    doorHoldSet().clear();                                   // метки живут один тик (враги пере-помечают каждый updateActors)
-    return sndEdge;
-}
+constexpr size_t ZT_DOOR_CAPACITY = 16;
+bool rcTryOpenDoor(int key);
+// Сигнал для SFX_DOOR при начале открытия и при полном закрытии.
+bool rcUpdateDoors(int floor, double px, double py, const Level& lvl);
 
 // Общий коэффициент гор. растяжки дисплея (faithful И DDA). 1.0 = без растяжки.
 // MD показывает узкий по ширине рендер растянутым → стены/двери ШИРОКИЕ. Ключи −/=. Дефолт 2.0.
@@ -77,7 +46,7 @@ inline double& faHStretch() { static double v = 2.2; return v; }
 //   Напольные объекты заканчиваются НИЗОМ на полу; ЛАМПЫ (0x62/63/64/75) висят ВЕРХОМ на ПОТОЛКЕ
 //   (top = горизонт − S/2). Доли — точные сдвиги/asr из дизасма хендлеров (в восьмых).
 inline bool& faDecor()    { static bool v = true; return v; }   // показывать декор
-inline int&  decorFrame() { static int  f = 0;    return f; }   // тик анимации декора (инкремент в main/кадр)
+inline int&  decorFrame() { static int  f = 0;    return f; }   // ZT/ZTU: счётчик мира, один шаг за тик симуляции
 
 // Один спрайт билборда объекта: тайл банка + вертикаль (в 1/16 S; S = высота клетки на дист., горизонт =
 // центр вида): topOff16 = (top−горизонт)·16/S, hFrac16 = высота·16/S, wFrac16 = ширина·16/ширина_клетки.
@@ -137,8 +106,16 @@ inline bool (*&pickupHiddenFn())(int, int, int) { static bool (*p)(int, int, int
 // Заполняет updateShots (weapons.hpp) каждый кадр; рисуются в drawDecorBillboards. Доли в 1/16 S.
 struct WorldFx { double wx, wy; int floor; uint8_t tile; int8_t topOff16; uint8_t hFrac16, wFrac16;
                  int sprId = -1; uint8_t efr = 0; bool corpse = false; float zlift = 0;
-                 uint8_t dir = 0, animSt = 0, variant = 0; bool foam = false; bool burned = false; uint8_t atkPose = 0; bool overlay = false;
-                 bool wide = false; };  // wide=огонь: ширина по cwd (X-растяжка дисплея ×2, ROM eda0), а не квадрат Sd. overlay=поверх стен (сейчас не исп.)
+                 uint8_t dir = 0, animation = 0, variant = 0; bool foam = false; bool burned = false; bool overlay = false;
+                 bool wide = false;   // огонь: ширина по cwd
+                 int8_t explosionShift = -1;  // DrawExplosion: shift of doubled native depth scale
+                 EffectSprite effect = EffectSprite::Legacy;
+                 uint8_t phase = 0;
+                 bool mapMarker = false;
+                 bool flameParticle = false;
+                 int16_t velocityX = 0, velocityY = 0; // $1BA04 view selection at the rendered eye
+                 double stepX = 0, stepY = 0, stepZ = 0; // Actual displacement after collision resolution.
+};
 inline std::vector<WorldFx>& worldFx() { static std::vector<WorldFx> v; return v; }
 
 #include "tuning.hpp"   // gameDist/playerPhysics/gameDistOctagonal — общие тумблеры reference-точности
@@ -178,17 +155,17 @@ struct MetaCache {
     const Level*    lvl  = nullptr;
     const uint8_t*  shadeRampData = nullptr; // регион рамп затенения (для ShadeRamps)
     const uint8_t*  fcTemplateData = nullptr; // шаблоны пол/потолок (5 env × 0xA0, для FloorCeil)
+    uint64_t assetRevision = 0;               // меняется при подмене per-episode данных (адрес буфера может остаться тем же)
     const uint16_t* texdefSrc = nullptr;     // живой texdef аниматора (256*8); null → база уровня
+    int signFloor = -1;
+    void setFloorSign(int floor);
     std::unordered_map<uint16_t, std::vector<uint8_t>> cache;
 
     void reset(const Level* l) { lvl = l; cache.clear(); } // вызывать при смене эпизода
     void invalidate(uint16_t meta) { cache.erase(meta); }  // аниматор: метатекстура изменилась
 
     // Текущий тайл слота метатекстуры: из живого texdef аниматора, иначе из базы уровня.
-    uint16_t texdefAt(uint16_t meta, int sub) const {
-        return texdefSrc ? texdefSrc[(static_cast<size_t>(meta & 0xFF) * 8) + sub]
-                         : lvl->texdef(meta, sub);
-    }
+    uint16_t texdefAt(uint16_t meta, int sub) const;
 
     const uint8_t* get(uint16_t meta) {
         auto it = cache.find(meta);
@@ -219,53 +196,9 @@ struct WallAnimator {
     std::vector<int> frameIdx, counter;      // на каждую анимацию: текущий кадр + счётчик до смены
     bool active = false;
 
-    // Применить кадр ai: записать его подстановки в live + инвалидировать затронутые метатекстуры.
-    void applyFrame(size_t ai, int fi) {
-        const auto& fr = lvl->wallAnims[ai].frames[(size_t)fi];
-        for (const auto& s : fr) {
-            uint16_t off = s.first;                          // байт-смещение в texdef
-            if (off + 1 >= live.size() * 2) continue;
-            size_t w = off / 2;                              // индекс тайл-слова = meta*8 + sub
-            if (w >= live.size()) continue;
-            live[w] = s.second;
-            if (mc) mc->invalidate((uint16_t)(off / 16));    // метатекстура = off/16
-        }
-    }
-
-    // (Пере)инициализация для эпизода: копируем базу texdef, подключаем как источник MetaCache,
-    // применяем кадр 0 каждой анимации (базовое состояние).
-    void init(const Level& l, MetaCache& cache) {
-        lvl = &l; mc = &cache;
-        live.assign(l.texdefT, l.texdefT + 256 * 8);
-        size_t na = l.wallAnims.size();
-        frameIdx.assign(na, 0);
-        counter.assign(na, 0);
-        for (size_t i = 0; i < na; ++i) counter[i] = l.wallAnims[i].period < 1 ? 1 : l.wallAnims[i].period;
-        active = na > 0;
-        mc->lvl = &l;                                        // согласуем эпизод
-        mc->texdefSrc = live.data();                         // рендер берёт живой texdef
-        mc->cache.clear();                                   // полная пересборка под новый источник
-        for (size_t i = 0; i < na; ++i)
-            if (!l.wallAnims[i].frames.empty()) applyFrame(i, 0);
-    }
-
-    // Один игровой кадр: для каждой анимации тикаем счётчик; на нуле — следующий кадр (циклично).
-    void update() {
-        if (!active || !lvl) return;
-        for (size_t ai = 0; ai < lvl->wallAnims.size(); ++ai) {
-            const auto& an = lvl->wallAnims[ai];
-            int nf = (int)an.frames.size();
-            if (nf < 1) continue;
-            if (--counter[ai] > 0) continue;
-            // ×wallAnimSlow(): ZT-аниматор (0x23c2) вызывался раз в игр.кадр, но рейкастер реально шёл ~30fps; порт на
-            // 60fps крутил бы анимацию вдвое быстрее (period=1 → строб 60Гц). Множитель настраивается в меню (дефолт 2.0).
-            int base = an.period < 1 ? 1 : an.period;
-            int eff = (int)(base * wallAnimSlow() + 0.5); if (eff < 1) eff = 1;
-            counter[ai] = eff;
-            frameIdx[ai] = (frameIdx[ai] + 1) % nf;
-            applyFrame(ai, frameIdx[ai]);
-        }
-    }
+    void applyFrame(size_t animation, int frame);
+    void init(const Level& level, MetaCache& cache);
+    void update();
 };
 
 // Стена для ЛУЧА (стены+двери) — луч останавливается и рисует текстуру.
@@ -362,12 +295,20 @@ inline bool ctElevArea(uint8_t ct){ return ct==0x31||ct==0x50||ct==0x54||ct==0x5
 
 // Лестничный наклон cabin по суб-позиции игрока (ZT @b51a: b612/b664/... задают $FF116E из subpos).
 // Возвращает false, если ct — не лестничная клетка.
+void rcOffsetEye(Camera& c);
+bool rcClampLiftPlayer(Camera& c, const Level& lvl);
+void rcCenterOnStair(Camera& c, const Level& lvl);
+int rcTickWalkingView(Camera& c); // Footstep event, or zero. Only the gameplay caller plays it.
+Camera rcWalkingView(const Camera& c);
+Camera rcInterpolateView(const Camera& previous, const Camera& current, const Level& level, double alpha);
+void rcBlendTransit(Camera& c, double oldPitch, double oldCabin, double alpha);
 bool rcStairCabin(Camera& c, uint8_t ct, double subX, double subY);   // тело в raycaster.cpp
 
 // ── ROM-ТОЧНЫЙ АВТОМАТ ПЕРЕХОДОВ (faElevZT) ───────────────────────────────────
 // Дизасм ZT (тройная сверка): step-on e3f8→@e420 (старт/стоп), b4e4→b768/b7aa (рампа кабины +
 // своп этажа), a3ec (центрирование). elevState: 0 idle | ±1 едет | ±2 приехал-стоп. cabin −64..+64.
-// ⚠ Знак elevState = ROM-семантика (+1=UP/floor--, -1=DOWN/floor++); вне этой функции нигде не читается.
+// Во время поездки кабина и текст HUD обновляются по частоте сцен Rev A.
+bool rcLiftFrame(const Camera& c);
 bool rcUpdateTransitZT(Camera& c, const Level& lvl, bool enteredNewCell);   // тело в raycaster.cpp
 
 // Вызывать КАЖДЫЙ кадр. enteredNewCell=true в кадре, когда игрок вошёл в новую клетку (x,y).
@@ -432,7 +373,14 @@ inline double ztEase(double cur, double target, double accel) {
     return cur;
 }
 // Полный шаг движения с ИНЕРЦИЕЙ. Явные намерения ввода (уже разрешённые из раскладки клавиш).
-void rcMovePhysics(Camera& c, const Level& lvl, bool fwd, bool back, bool strafeL, bool strafeR, bool turnL, bool turnR, bool runMod, bool halveMove, bool noclip);   // тело в raycaster.cpp
+struct PlayerMotion {
+    int impulseX = 0, impulseY = 0, impulseForward = 0;
+    bool airborne = false;
+    bool stickMove = false;
+};
+void rcMovePhysics(Camera& c, const Level& lvl, double fwd, double back, double strafeL, double strafeR,
+                   double turnL, double turnR, bool runMod, bool halveMove, bool noclip,
+                   PlayerMotion motion = {});
 
 // Дальность видимости по режиму темноты env (0 Bright..4 Black) — клаустрофобный полумрак ZT.
 inline double rcMaxVis(int envMode) {
@@ -746,10 +694,15 @@ struct ShadeRamps {
     uint8_t lo[8][16], hi[8][16];   // [банд][индекс] -> затенённый индекс (lo/hi для дизеринга); диагональ CLUT (сплошной тексель)
     uint8_t full[8][256];           // ПОЛНАЯ CLUT банда: [банд][байт=2 текселя] -> затенённый байт (hi=лев.px, lo=прав.px). ROM ccb6/скейлер move.b (a3,d0.w)
     int env = -1;
+    const uint8_t* source = nullptr;   // эпизод June меняет весь блок CLUT при том же env
+    uint64_t revision = ~uint64_t{0};
     // base = регион рамп (копия ROM с 0x3392): MAIN[b] = base + b*0x100; HAZE[b] = base + 0x800 + b*0x100.
-    void build(const uint8_t* base, int envMode) {
-        if (envMode == env || !base) return;
+    void build(const uint8_t* base, int envMode, uint64_t assetRevision = 0) {
+        if (!base) return;
+        if (envMode == env && base == source && assetRevision == revision) return;
         env = envMode;
+        source = base;
+        revision = assetRevision;
         size_t setBase = (envMode == 2) ? 0x800 : 0x0;     // Haze (env2) → HAZE-набор
         for (int b = 0; b < 8; ++b) {
             for (int by = 0; by < 256; ++by)               // полная CLUT (как a3=-$7176 в скейлере)
@@ -785,12 +738,18 @@ struct ShadeRamps {
 struct FloorCeil {
     int env = -1;
     bool ok = false;
+    const uint8_t* source = nullptr;   // per-episode fc-шаблоны June
+    uint64_t revision = ~uint64_t{0};
     const uint8_t* tpl = nullptr;              // СЫРОЙ шаблон env (0xA0): [0..0x4f] нечёт-кол, [0x50..0x9f] чёт
+    Palette cachedPal;
     uint8_t loIdx[80] = {}, hiIdx[80] = {};   // индексы палитры по строке (lo=тёмный, hi=светлый)
     uint8_t hiCnt[80] = {};                    // 0..4 — сколько из 4 семплов = hiIdx (доля яркого)
-    void build(const uint8_t* fcBase, const Palette& pal, int envMode) {
-        if (envMode == env) return;
+    void build(const uint8_t* fcBase, const Palette& pal, int envMode, uint64_t assetRevision = 0) {
+        if (envMode == env && fcBase == source && assetRevision == revision && pal.c == cachedPal.c) return;
+        cachedPal = pal;
         env = envMode;
+        source = fcBase;
+        revision = assetRevision;
         tpl = fcBase ? fcBase + (size_t)(envMode & 7) * 0xA0 : nullptr;
         ok = (tpl != nullptr);
         if (!ok) return;
@@ -896,6 +855,41 @@ inline uint32_t floorCeilColorExact(const Palette& pal, const FloorCeil& fc, int
     return pal.c[idx & 0x0F];
 }
 
+// $EDA0 samples a single 32x32 tile. Each tile restarts both accumulators.
+template <typename Read, typename Put, typename Occluded, typename Shade>
+inline void drawSpriteTile(int sw, int sh, double left, double top, double columnPx, double rowPx,
+                           int columns, int height, bool mirror, Read readPair,
+                           Put put, Occluded occluded, Shade shade) {
+    if (columns <= 0 || height <= 0 || columnPx <= 0 || rowPx <= 0) return;
+    // Rasterize at output pixel centers, keeping native sampling coordinates when clipped.
+    const int x0 = std::max(0, (int)std::ceil(left - 0.5));
+    const int x1 = std::min(sw, (int)std::ceil(left + columns * columnPx - 0.5));
+    const int y0 = std::max(0, (int)std::ceil(top - 0.5));
+    const int y1 = std::min(sh, (int)std::ceil(top + height * rowPx - 0.5));
+    if (x0 >= x1 || y0 >= y1) return;
+    const int skippedRows = std::max(0, int(std::floor(-top / rowPx)));
+    const int step = 0x200000 / height;
+    const int firstRow = skippedRows * 32 / height;
+    const int fraction = (((skippedRows * 32 % height) * step) >> 5) & 0xffff;
+    for (int x = x0; x < x1; ++x) {
+        if (occluded(x)) continue;
+        const int pixel = std::clamp(int((x + 0.5 - left) * 2 / columnPx), 0, columns * 2 - 1);
+        const int col = pixel / 2;
+        // NarrowSpriteColumnSteps ($104D6) starts at column zero, then takes its first half-step.
+        int sourceCol = columns < 16 ? std::max(0, (2 * col - 1) * 8 / columns) : col * 16 / columns;
+        if (mirror) sourceCol = 15 - sourceCol;
+        const bool lowNibble = ((pixel & 1) != 0) != mirror;
+        for (int y = y0; y < y1; ++y) {
+            const int row = std::clamp(int((y + 0.5 - top) / rowPx), 0, height - 1);
+            // $F6E8 row tables for H<=80. The large-height kernel adds its fraction before sampling.
+            const int sourceRow = height <= 80 ? (2 * row + 1) * 16 / height :
+                firstRow + ((fraction + (row - skippedRows + 1) * step) >> 16);
+            const uint8_t pair = readPair(sourceCol, sourceRow);
+            if (pair) put(x, y, shade(x, pair, lowNibble));  // only a whole zero byte is transparent
+        }
+    }
+}
+
 // ── РЕНДЕР ДЕКОРА-БИЛБОРДОВ (точно как блиттер ZT eda0 + хендлеры) ──────────────
 // Рисуется ПОСЛЕ стен в «экранном пространстве» рендера (нат-буфер faithful или фреймбуфер DDA).
 // Билборд — экранный прямоугольник в центре клетки по X (как eda0: верх на screenY, вниз на высоту),
@@ -910,11 +904,58 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
                                 const ShadeRamps& ramps, bool doShade, int drawDist,
                                 Put put, WallCloser wallCloser, SX sx, ColH colH) {
     const int ccx = (int)cam.px, ccy = (int)cam.py;
-    struct Item { double f, l; DecorDef d; bool square = false; int sprId = -1; uint8_t efr = 0; bool corpse = false; float zlift = 0; uint8_t dir = 0, animSt = 0, variant = 0; bool foam = false; bool burned = false; uint8_t atkPose = 0; bool overlay = false; };  // overlay=огонь поверх стен
+    struct Item {
+        double f, l;
+        DecorDef d;
+        bool square = false;
+        int sprId = -1;
+        uint8_t efr = 0;
+        bool corpse = false;
+        double zlift = 0;
+        uint8_t dir = 0, animation = 0, variant = 0;
+        bool foam = false, burned = false, overlay = false;
+        int8_t explosionShift = -1;
+        EffectSprite effect = EffectSprite::Legacy;
+        uint8_t phase = 0;
+        int mapClass = 0;
+        double wallDepth = 0;
+    };
     // Очередь создаётся на каждом кадре. Сохраняем её ёмкость между кадрами, чтобы при BZT-пачках
     // статуй не было серий реаллокаций и скачков времени именно во время движения камеры.
     static thread_local std::vector<Item> items;
     items.clear();
+    static thread_local transit::BillboardQueue queue;
+    const bool release = ztReleaseEffects();
+    const bool smooth = release && megaScaling();
+    // Keep integer admission, ordering and wall tests. The visual projection
+    // uses the unrounded dot products, even for stationary map cells.
+    auto project = [&](const EnemyProjection& p, double& f, double& l) {
+        const double depth = p.forward / 1024.;
+        if (smooth) {
+            f = std::max(1./1024, f);
+        } else {
+            f = depth;
+            l = p.offset * depth / 64;
+        }
+        return depth;
+    };
+    if (release) queue.reset(lvl);
+    auto queueCell = [&](double x, double y, int ct, const DecorDef& d) {
+        const auto p = projectMapObject(cam, x, y);
+        if (!p.forward) return;
+        const double dx = x - cam.px, dy = y - cam.py;
+        double f = dx * cam.dirX + dy * cam.dirY, l = dy * cam.dirX - dx * cam.dirY;
+        const double wallDepth = project(p, f, l);
+        const int index = int(items.size());
+        items.push_back({f, l, d});
+        items.back().mapClass = ct;
+        items.back().wallDepth = wallDepth;
+        const int scale = 65536 / p.forward;
+        if (ct == 0x26 && enemyOctagonal(p.dx, p.dy) < 0xa00)
+            queue.actor(index, scale);
+        else
+            queue.mapObject(index, int(x), int(y), scale);
+    };
     for (int y = ccy - drawDist; y <= ccy + drawDist; ++y) {
         if (y < 0 || y >= lvl.H) continue;
         for (int x = ccx - drawDist; x <= ccx + drawDist; ++x) {
@@ -926,18 +967,32 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
             int corpseSlot = decorCorpseSlot(ct); bool burntDecor = decorBurntCt(ct);
             if (corpseSlot >= 0 || burntDecor) {
                 int slot = burntDecor ? 0 : corpseSlot;
-                if (slot < 0 || !g_enemyAnim[slot].ok) continue;
-                double rx0 = (x + 0.5) - cam.px, ry0 = (y + 0.5) - cam.py;
-                double f0 = rx0 * cam.dirX + ry0 * cam.dirY; if (f0 < 0.05) continue;
+                if (slot < 0 || (burntDecor && ztReleaseEffects() ? g_burntRemains.empty() : !g_enemyAnim[slot].ok)) continue;
+                const double rx0 = x + 0.5 - cam.px, ry0 = y + 0.5 - cam.py;
+                double f0 = rx0 * cam.dirX + ry0 * cam.dirY;
                 double l0 = ry0 * cam.dirX - rx0 * cam.dirY;
+                double wallDepth = f0;
+                if (release) {
+                    const auto p = projectMapObject(cam, x + 0.5, y + 0.5);
+                    if (!p.forward) continue;
+                    wallDepth = project(p, f0, l0);
+                    queue.mapObject(int(items.size()), x, y, 65536 / p.forward);
+                } else if (f0 < 0.05) continue;
                 DecorDef dummy = {{{0, 0, 1, 1, 0}}, 1};
-                // sprId=slot, animSt=3(death/corpse-anim); burnt → burned=true (спрайт заменится на g_burntRemains). efr=0 статик.
-                items.push_back({f0, l0, dummy, false, slot, 0, false, 0.f, 0, (uint8_t)(burntDecor ? 0 : 3), 0, false, burntDecor, 0, false});
+                const uint8_t anim = juneEnemies() && slot < 5 ? JUNE_ANIMATIONS[slot].death : ZT_CORPSE_ANIMATION[slot];
+                const uint8_t corpseFrame = burntDecor && ztReleaseEffects() ? 2 : 0;
+                items.push_back({f0, l0, dummy, false, slot, corpseFrame, false, 0.f, 0, anim, 0, false, burntDecor});
+                items.back().wallDepth = wallDepth;
                 continue;
             }
+            if (ztReleaseEffects() && ct == 0x18) continue;  // drawn by the map fire in worldFx
             if (!decorForCt(ct, dd)) {                        // не декор → может быть пикап оружия/предмета
                 if (!itemBillboardForCt(ct, dd)) continue;
                 if (pickupHiddenFn() && pickupHiddenFn()(cam.floor, x, y)) continue;  // уже подобран
+            }
+            if (ztReleaseEffects()) {
+                queueCell(x + 0.5, y + 0.5, ct, dd);
+                continue;
             }
             double rx = (x + 0.5) - cam.px, ry = (y + 0.5) - cam.py;
             double f = rx * cam.dirX + ry * cam.dirY;          // forward (как faProject)
@@ -949,24 +1004,63 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
     // Динамические эффекты стрельбы (взрывы/снаряды): мировые позиции → билборды того же прохода.
     for (const WorldFx& fx : worldFx()) {
         if (fx.floor != cam.floor) continue;
-        double rx = fx.wx - cam.px, ry = fx.wy - cam.py;
+        if (ztReleaseEffects() && (fx.effect == EffectSprite::AlarmCamera || fx.effect == EffectSprite::MapFire)) {
+            const bool fire = fx.effect == EffectSprite::MapFire;
+            queueCell(fx.wx, fx.wy, fire ? 0x18 : 0x26, {{{fx.tile, 0, 0, 0, 0}}, 1});
+            continue;
+        }
+        const double remaining = smooth ? 1 - cam.spriteAlpha : 0;
+        const double wx = fx.wx - remaining * fx.stepX, wy = fx.wy - remaining * fx.stepY;
+        double rx = wx - cam.px, ry = wy - cam.py;
         double f = rx * cam.dirX + ry * cam.dirY;
-        if (f < 0.05) continue;
         double l = ry * cam.dirX - rx * cam.dirY;
+        double wallDepth = f;
+        uint8_t dir = fx.dir;
+        const bool enemy = !fx.mapMarker && fx.sprId >= 0 && fx.sprId < 16;
+        if (release) {
+            const auto projected = fx.mapMarker
+                ? projectMapObject(cam, wx, wy)
+                : projectEnemy(cam, wx, wy);
+            if (!projected.forward) continue;
+            const int scale = 65536 / projected.forward;
+            if (fx.mapMarker) queue.mapObject(int(items.size()), int(fx.wx), int(fx.wy), scale);
+            else queue.actor(int(items.size()), scale);
+            wallDepth = project(projected, f, l);
+            if (enemy) {
+                const auto& bank = fx.variant && g_enemyAnimVar2[fx.sprId].ok
+                    ? g_enemyAnimVar2[fx.sprId] : g_enemyAnim[fx.sprId];
+                dir = ztEnemyView(projected.dx, projected.dy,
+                                  fx.velocityX, fx.velocityY, bank.directions(fx.animation));
+            }
+        } else if (f < 0.05) continue;
         DecorDef d = {{{fx.tile, fx.topOff16, fx.hFrac16, fx.wFrac16, 0}}, 1};
-        items.push_back({f, l, d, !fx.wide, fx.sprId, fx.efr, fx.corpse, fx.zlift, fx.dir, fx.animSt, fx.variant, fx.foam, fx.burned, fx.atkPose, fx.overlay});   // square=!wide: огонь по cwd (×2), эффекты/враги квадрат Sd
+        items.push_back({f, l, d, !fx.wide, fx.sprId, fx.efr, fx.corpse, fx.zlift, dir, fx.animation, fx.variant, fx.foam, fx.burned, fx.overlay, fx.explosionShift, fx.effect, fx.phase});
+        items.back().wallDepth = wallDepth;
+        if (remaining) items.back().zlift -= remaining * fx.stepZ;
     }
     // painter's: дальние раньше, ближние поверх (z-тест только против стен)
-    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.f > b.f; });
+    if (items.empty()) return;
+    const auto* order = release ? &queue.drawOrder(cam, lvl, drawDist) : nullptr;
+    if (!release) std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.f > b.f; });
 
     const double horizon = SH * 0.5;
     const int frame = decorFrame();
+    const int env = lvl.env(cam.floor);
+    const int beam = 56 + cam.bob.offsetX(2);
+    const bool flashlight = flActive() && !nvActive();
+    auto spritePair = [&](int x, int normal, uint8_t pair) {
+        const int column = x * 128 / SW;
+        const int b = flashlight && column >= beam && column < beam + 16 ? 0 : normal;
+        return g_spriteClut().band[b][pair];
+    };
     uint8_t tile[32 * 32];
     // КЛАМП МАСШТАБА (ограничение железа eda0 0x12C): при f<clampF держим РАЗМЕР (S/cw) как на f=clampF —
     // MD не умеет hw-скейл спрайтов, софт-скейлер не растит их бесконечно у самого лица. Позиция — по реальному f.
     const double clampF = faSpriteClampF();
     const double fSizeMin = (clampF > 1e-6) ? clampF : 1e-6;
-    for (const auto& it : items) {
+    const size_t drawCount = order ? order->size() : items.size();
+    for (size_t i = 0; i < drawCount; ++i) {
+        const auto& it = items[order ? (*order)[i] : i];
         const double f = it.f, l = it.l;
         const double fS = (f < fSizeMin) ? fSizeMin : f;        // f для РАЗМЕРА (кламп), не для позиции
         const double S  = colH(fS);                             // высота клетки (полной стены) на дистанции (клампнута)
@@ -983,6 +1077,15 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
             : (S * cam.pitch * faStairUni() / 64.0 + cam.pitch * faStairUni());
         const double hz = horizon + pitchShift;
         const int band = doShade ? bandForHeight((int)(64.0 / f)) : 0;  // тот же банд, что у стены на f
+        auto smoothDraw = [&](SpriteRect bounds, SpriteSource src, int normal, bool clut) {
+            drawSmoothSprite(SW, SH, bounds, src, wallPal,
+                [&](int x) -> const uint8_t* {
+                    if (!clut) return nullptr;
+                    const int col = x * 128 / SW;
+                    return g_spriteClut().band[flashlight && col >= beam && col < beam + 16 ? 0 : normal];
+                },
+                [&](int x) { return wallCloser(x, it.wallDepth); }, put);
+        };
         // ПЕНА ОГНЕТУШИТЕЛЯ: ФОРМА декор-тайла 0 (как ZT draw 0x14272), но огненные индексы РЕМАПЛЮ в сине-белую пену
         // (ZT рисует тот же тайл палитра-линией 0x20d2 = голубой, а не 0x20f2 = огонь). Размер квадрат wFrac·S/16.
         if (it.foam) {
@@ -1010,101 +1113,99 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
         }
         // РЕАЛЬНЫЙ СПРАЙТ ВРАГА (ARGB-дерево). Размер по ZT-формуле (eda0/0x1BCAA): ширина=drawW·S/32,
         // высота=drawH·S/16 (S = высота стены = мастер-скейл). Кадр ходьбы efr; corpse = лежит на полу.
-        if (it.sprId >= 0 && it.sprId < 16 && g_enemyAnim[it.sprId].ok) {
+        if (it.sprId >= 0 && it.sprId < 16 && (g_enemyAnim[it.sprId].ok || (it.burned && !g_burntRemains.empty()))) {
             // FH вар2: при variant==1 и наличии АЛЬТ-БАНКА (другая модель, напр. коммандо) берём ЕГО целиком
             EnemyAnimSet& A = (it.variant && g_enemyAnimVar2[it.sprId].ok) ? g_enemyAnimVar2[it.sprId] : g_enemyAnim[it.sprId];
-            // ВЫБОР АНИМАЦИИ: 0=ходьба (по направлению dir), 1=стрельба/удар, 2=стаггер, 3=смерть, 4=лазанье по стене. Фолбэк → ходьба.
-            std::vector<EnemySprite>* lst = &A.walk[it.dir < (uint8_t)A.walkDirs ? it.dir : 0];
-            // Hydaca потолок: при variant==1 и наличии walkB (тот же банк) используем второй набор ходьбы
-            if (it.variant && A.hasVariant && it.animSt == 0) {
-                uint8_t bd = it.dir < (uint8_t)A.walkBDirs ? it.dir : 0;
-                if (!A.walkB[bd].empty()) lst = &A.walkB[bd];
-            }
-            if (it.animSt == 1) {                                          // огонь: fire2 по atkPose, иначе DIRECTIONAL (ROM 1ba04)
-                lst = (it.atkPose && !A.fire2.empty()) ? &A.fire2
-                    : (A.fireDirs > 0 && it.dir < (uint8_t)A.fireDirs && !A.fireD[it.dir].empty()) ? &A.fireD[it.dir]
-                    : (!A.fire.empty() ? &A.fire : lst);
-            }
-            else if (it.animSt == 2) {                                     // стаггер: DIRECTIONAL (facing=velocity, как ROM $2a/$2c)
-                if (A.hitDirs > 0 && it.dir < (uint8_t)A.hitDirs && !A.hitD[it.dir].empty()) lst = &A.hitD[it.dir];
-                else if (!A.hit.empty()) lst = &A.hit;
-            }
-            else if (it.animSt == 3 && !A.death.empty()) lst = &A.death;
-            else if (it.animSt == 4) {                                     // Hydaca лазанье: DIRECTIONAL вертик. поза (6) по ракурсу, иначе одиночная
-                if (A.climbDirs > 0 && it.dir < (uint8_t)A.climbDirs && !A.climbDir[it.dir].empty()) lst = &A.climbDir[it.dir];
-                else if (!A.climb.empty()) lst = &A.climb;
-            }
-            else if (it.animSt == 5) {                                     // Hydaca ПАДЕНИЕ (ZT draw state2): dir 0=вверх a8 / 2=мёртв a10 / 1=вниз a1 (climb)
-                if (it.dir == 0 && !A.fallUp.empty())        lst = &A.fallUp;
-                else if (it.dir == 2 && !A.fallDead.empty()) lst = &A.fallDead;
-                else if (!A.climb.empty())                   lst = &A.climb;
-            }
-            else if (it.animSt == 6 && !A.morph.empty())       lst = &A.morph;        // Sgt морф (ZT 1b628, ступени по efr)
-            else if (it.animSt == 7 && !A.pretendLie.empty())  lst = &A.pretendLie;   // Boss3 притворство: лежит (a10)
-            else if (it.animSt == 8 && !A.pretendJerkA.empty())lst = &A.pretendJerkA; // Boss3 дёрг (a7, 15/16)
-            else if (it.animSt == 9 && !A.pretendJerkB.empty())lst = &A.pretendJerkB; // Boss3 дёрг-альт (a8, 1/16)
-            else if (it.animSt == 10) {                                              // Revenant падение (ZT 1adfe): efr = стадия 0..3
-                int fi = it.efr > 3 ? 3 : it.efr;
-                if (!A.revFall[fi].empty()) lst = &A.revFall[fi];
-            }
-            else if (it.animSt == 11) {                                              // BZT June special-stagger A (weapon D)
-                if (A.juneStagADirs > 0 && it.dir < (uint8_t)A.juneStagADirs && !A.juneStagAD[it.dir].empty())
-                    lst = &A.juneStagAD[it.dir];
-                else if (!A.juneStagA.empty()) lst = &A.juneStagA;
-            }
-            else if (it.animSt == 12) {                                              // BZT June special-stagger B (weapon B)
-                if (A.juneStagBDirs > 0 && it.dir < (uint8_t)A.juneStagBDirs && !A.juneStagBD[it.dir].empty())
-                    lst = &A.juneStagBD[it.dir];
-                else if (!A.juneStagB.empty()) lst = &A.juneStagB;
-            }
-            else if (it.animSt == 13 && !A.juneCorpse.empty()) lst = &A.juneCorpse; // BZT June resting corpse after CB→CC
-            // ⭐СПАЛЁННЫЙ труп → BURNT REMAINS спрайт (ZT 1b8d8, банк 0x1cb96a), НЕ обычный труп/перекраска.
-            // burned=true в worldFx ставится ТОЛЬКО у AT_CORPSE (живой AT_ENEMY его не передаёт), поэтому it.corpse
-            // (=!hasDeath, костыль сплющивания) тут не нужен — иначе горючие враги С death-анимацией (Imp/FH/Hydaca) не заменялись бы.
-            if (it.burned && !g_burntRemains.empty()) lst = &g_burntRemains;
-            auto& frames = *lst;
+            const auto& frames = it.burned && !g_burntRemains.empty() ? g_burntRemains : A.frames(it.animation, it.dir);
             if (frames.empty()) continue;
-            size_t efi = it.efr; if (it.animSt == 10) efi = 0;   // revFall: стадия УЖЕ выбрала аним → внутри суб0
-            const EnemySprite& es = frames[efi < frames.size() ? efi : 0];
+            const EnemySprite& es = frames[it.efr < frames.size() ? it.efr : 0];
             if (!es.ok) continue;
-            // РАЗМЕР ПО ТАЙЛ-СЕТКЕ спрайта (ИСПРАВЛЕН аспект): real px = Wтайл·32 × Hтайл·32 = es.w × es.h →
-            // экранные W/H пропорц. РЕАЛЬНЫМ пикселям, единый скейл K (0.375·S держит гуманоида 1×2 на ~0.75·S).
-            // Пёс (1×1=32×32)=КВАДРАТ низкий, Hydaca (2×1=64×32)=ШИРОКАЯ низкая, боссы (2×2) крупнее. (Был баг:
-            // drawW/drawH≈равны + формула 16/8 делала ВСЕХ вытянутыми 1:2 → пёс/Hydaca выглядели длинными.)
-            // РАЗМЕР: MD НЕ hw-скейлит — eda0 масштабирует ЦЕЛОЧИСЛЕННЫМ scale=64/F (клам 0x12c), H=drawH·scale>>4
-            // (>>4 = /16 огрубляет → КРУПНЫЕ дискретные ступени по дистанции, не плавно). Порт считал от float S/f.
+            if (smooth && !es.tiles.empty()) {
+                const double scale = std::clamp(faSpriteScaleC() / fS, 1., 300.);
+                if ((env != 0 || nvActive()) && scale < 8) continue;
+                const double lift = it.sprId == 3 ? .125 + .75 * it.zlift : it.zlift;
+                const double origin = (faTransitZT() || cam.elevState != 0)
+                    ? horizon + colH(1) / 64 * scale * (cam.pitch / 64 + .5 - lift)
+                    : hz + colH(1) / 64 * scale * (.5 - lift);
+                const double unit = SH / 80. * faSpriteSizeK() / ZT_SPRITE_SIZE;
+                const int shade = nvActive() ? 11 : faSpriteBandRom() ? bandForSprite(f, env) : band;
+                smoothDraw(spriteFrameRect(es, cx, origin, scale, unit), {&es, nullptr, false},
+                           std::clamp(shade + faSpriteBandAdj(), 0, 11), faSpriteClut() && g_spriteClut().ok);
+                continue;
+            }
             double height, width;
+            int columns = 0, rows = 0, nativeDepth = 0;
             if (faSpriteDiscScale()) {
                 int scaleI = (int)(faSpriteScaleC() / fS);                  // ZT invDepth = 64/F, ЦЕЛЫЙ
                 if (scaleI < 1) scaleI = 1; if (scaleI > 0x12c) scaleI = 0x12c;
                 // ⭐ROM-ТОЧНАЯ ФОРМУЛА (1bcaa): на ТАЙЛ width=drawW·scale>>5, height=drawH·scale>>4; спрайт = Wт×Hт тайлов.
                 //   ⚠drawW/drawH — PER-SPRITE поля кадра (ROM +2/+3): ГУМАНОИДЫ 6, Dog/БОССЫ 8 → Dog/боссы КРУПНЕЕ человека.
                 //   Старый порт брал жёстко 6 + нормировал по tile-размеру (es.h/64) → Dog вдвое мельче, хотя в ROM drawH=8>6.
+                nativeDepth = scaleI;
                 int dW = es.drawW > 0 ? es.drawW : 6, dH = es.drawH > 0 ? es.drawH : 6;
-                int wtile = (dW * scaleI) >> 5; if (wtile < 1) wtile = 1;  // ширина 1 тайла на экране (>>5)
-                int htile = (dH * scaleI) >> 4; if (htile < 1) htile = 1;  // высота 1 тайла на экране (>>4 → выше)
-                int Wt = es.w / 32, Ht = es.h / 32; if (Wt < 1) Wt = 1; if (Ht < 1) Ht = 1;   // тайлов по ширине/высоте
-                // ⚠НОРМИРОВКА на 2-тайловый эталон-гуманоид (·0.5 по H) → K=2.1 (существующий ini) даёт ТОТ ЖЕ гуманоид, что
-                // старая формула (hstep·es.h/64). Dog/боссы (drawH=8, Wт/Hт≠гуманоида) получают верный ОТНОСИТЕЛЬНЫЙ размер.
-                double unit = (SH / 80.0) * faSpriteSizeK();               // ZT-доля вида (K=2.1 совместим со старым ini)
-                height = htile * Ht * unit * 0.5;                          // Hтайлов·(drawH·scale>>4)·0.5 (норм. на эталон 2 тайла)
-                width  = wtile * Wt * unit;                                // Wтайлов·(drawW·scale>>5) (×2 дисплей ÷2 норм. = ×1)
+                int wtile = (dW * scaleI) >> 5, htile = (dH * scaleI) >> 4;
+                if (ztReleaseEffects() && (!wtile || !htile)) continue;
+                columns = std::max(1, wtile) * std::max(1, es.w / 32);
+                rows = std::max(1, htile) * std::max(1, es.h / 32);
+                // $1BCAA counts byte columns and individual scanlines.
+                const double size = faSpriteSizeK() / (ztReleaseEffects() ? ZT_SPRITE_SIZE : 2.0);
+                const double unit = (SH / 80.0) * size;
+                height = rows * unit;
+                width = columns * 2 * unit;
             } else {
                 double K = 0.375 * S;                                       // старый плавный float-скейл
                 height = (es.h / 32.0) * K; width = (es.w / 32.0) * K;
             }
             if (it.corpse) { height *= 0.42; width *= 1.25; }            // ОБЫЧНЫЙ труп (без death-anim) сплющен в кучу; burnt-remains НЕ трогаем —
             // у него свои drawW=7/drawH=6 (ROM 1cb96a) → размер уже задан формулой 1bcaa (было ×0.42 → неверно, юзер: «не соответствует оригиналу»)
-            double bottomY = hz + S * 0.5 - it.zlift * S * 0.9;     // ноги на полу; zlift>0 = поднят к потолку (Hydaca «на стене/потолке»)
-            double topY = bottomY - height;
-            double xa = cx - width * 0.5;
-            int ix0 = (int)std::ceil(xa), ix1 = (int)std::floor(cx + width * 0.5);
-            int iy0 = (int)std::ceil(topY), iy1 = (int)std::floor(bottomY) - 1;
+            // ZT stores the anchor of each pose, including the asymmetric wall and falling Crawler frames.
+            const bool native = !juneEnemies();
+            const double lift = native && it.sprId == 3 ? 0.125 + 0.75 * it.zlift : it.zlift;
+            const double originY = hz + S * (0.5 - lift * (native ? 1.0 : 0.9));
+            double topY = originY - height * (native ? std::min<int>(es.anchorY, 2) * 0.5 : 1.0);
+            double xa = cx - width * (native ? std::min<int>(es.anchorX, 2) * 0.5 : 0.5);
+            const bool integerAnchor = ztReleaseEffects() && columns > 0 && rows > 0;
+            if (integerAnchor) {
+                const double columnPx = std::abs(sx(1, 1) - sx(1, 0)) / 64;
+                const double rowPx = colH(1) / 64;
+                xa = std::floor(cx / columnPx) * columnPx - frameAnchorOffset(es.anchorX, columns) * width / columns;
+                const double projectedY = (faTransitZT() || cam.elevState != 0)
+                    ? horizon + rowPx * nativeDepth * (cam.pitch / 64.0 + 0.5 - lift)
+                    : hz + rowPx * nativeDepth * (0.5 - lift);
+                topY = std::floor(projectedY / rowPx) * rowPx - frameAnchorOffset(es.anchorY, rows) * height / rows;
+            }
+            if (integerAnchor && faSpriteClut() && g_spriteClut().ok && !es.tiles.empty()) {
+                if ((env != 0 || nvActive()) && nativeDepth < 8) continue;
+                const int shade = nvActive() ? 11 : faSpriteBandRom() ? bandForSprite(f, env) : band;
+                const int normal = std::clamp(shade + faSpriteBandAdj(), 0, 11);
+                const int tileW = columns / (es.w / 32), tileH = rows / (es.h / 32);
+                const double colPx = width / columns, linePx = height / rows;
+                for (int ty = 0; ty < es.h / 32; ++ty) for (int tx = 0; tx < es.w / 32; ++tx) {
+                    // Mirroring already reversed the pixels in decodeEnemyFrame.
+                    // All Rev A CLUTs commute with exchanging the two nibbles.
+                    const auto& tile = es.tiles[ty * (es.w / 32) + tx];
+                    drawSpriteTile(SW, SH, xa + tx * tileW * colPx, topY + ty * tileH * linePx,
+                        colPx, linePx, tileW, tileH, false,
+                        [&](int col, int row) { return tile.pairs[row][col]; },
+                        put, [&](int x) { return wallCloser(x, f); },
+                        [&](int x, uint8_t pair, bool low) {
+                            const uint8_t value = spritePair(x, normal, pair);
+                            return wallPal.c[low ? value & 15 : value >> 4];
+                        });
+                }
+                continue;
+            }
+            const double bottomY = topY + height;
+            const double sample = integerAnchor ? 0.5 : 0.0;
+            int ix0 = (int)std::ceil(xa - sample);
+            int ix1 = native ? (int)std::ceil(xa + width - sample) - 1 : (int)std::floor(xa + width);
+            int iy0 = (int)std::ceil(topY - sample);
+            int iy1 = (int)(integerAnchor ? std::ceil(bottomY - sample) : std::floor(bottomY)) - 1;
             if (ix1 < 0 || ix0 > SW - 1 || iy1 < 0 || iy0 > SH - 1 || width < 0.5 || height < 0.5) continue;
             if (ix0 < 0) ix0 = 0; if (ix1 > SW - 1) ix1 = SW - 1; if (iy0 < 0) iy0 = 0; if (iy1 > SH - 1) iy1 = SH - 1;
             double fdim = (band > 0) ? (1.0 - band * 0.07) : 1.0; if (fdim < 0.4) fdim = 0.4;
             // CLUT-ШЕЙД спрайта (eda0/0x10d1be, как стены): сырой тексель → байт(2 текселя) → CLUT[band][byte] → пал.
-            const bool useClut = faSpriteClut() && g_spriteClut().ok && !es.idx.empty() && !it.burned;
+            const bool useClut = faSpriteClut() && g_spriteClut().ok && !es.tiles.empty() && (!it.burned || ztReleaseEffects());
             // band спрайта: ROM-формула (ed50: освещение этажа + scale) ЛИБО как стена (bandForHeight).
             int sband = faSpriteBandRom() ? bandForSprite(f, lvl.envT[cam.floor]) : band;
             sband += faSpriteBandAdj(); if (sband < 0) sband = 0; if (sband > 11) sband = 11;
@@ -1115,10 +1216,9 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
                     int sv = (int)((iy + 0.5 - topY) / height * es.h); if (sv < 0) sv = 0; if (sv >= es.h) sv = es.h - 1;
                     uint32_t c;
                     if (useClut) {                                       // ⭐CLUT-путь: тексель → байт → CLUT → пал
-                        uint8_t t = es.idx[(size_t)sv * es.w + su];
-                        if (t == 0) continue;                            // прозрачно (idx0)
-                        int suE = su & ~1, suO = suE + 1; if (suO >= es.w) suO = suE;   // байт-колонка (2 текселя)
-                        uint8_t byte = (uint8_t)((es.idx[(size_t)sv * es.w + suE] << 4) | es.idx[(size_t)sv * es.w + suO]);
+                        const auto& tile = es.tiles[(sv / 32) * (es.w / 32) + su / 32];
+                        uint8_t byte = tile.pairs[sv % 32][(su % 32) / 2];
+                        if (!(byte & ((su & 1) ? 0x0f : 0xf0))) continue;
                         uint8_t sh = g_spriteClut().band[sband][byte];
                         uint8_t nib = (su & 1) ? (sh & 0x0F) : (sh >> 4);
                         c = wallPal.c[nib];
@@ -1134,30 +1234,95 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
             }
             continue;                                                    // спрайт врага нарисован
         }
-        // MD-ДИСКРЕТНЫЙ масштаб объекта на полу (пикапы/декор идут через тот же eda0/1bcaa, что враги — размер
-        // ступенями по целому scale, не плавно). Квантуем S/cw тем же множителем, что у врагов.
-        double Sd = S, cwd = cw;
-        if (faSpriteDiscScale()) {
-            int scaleI = (int)(faSpriteScaleC() / fS); if (scaleI < 1) scaleI = 1; if (scaleI > 0x12c) scaleI = 0x12c;
-            int hstep = (6 * scaleI) >> 4; if (hstep < 1) hstep = 1;
-            double cont = 6.0 * faSpriteScaleC() / fS / 16.0;             // непрерывный эквивалент hstep (без огрубления)
-            double m = (cont > 0.01) ? (double)hstep / cont : 1.0;        // отношение дискр/непрер → квантует размер ступенями
-            Sd = S * m; cwd = cw * m;
-        }
         // band для спрайтового CLUT-шейда декора (по освещению этажа + scale, как враги; ZT eda0 CLUT 0x10d1be)
         const bool decClut = faDecorSpriteClut() && g_spriteClut().ok;
         int sbandD = band;
         if (decClut) { sbandD = faSpriteBandRom() ? bandForSprite(f, lvl.envT[cam.floor]) : band;
                        sbandD += faSpriteBandAdj(); if (sbandD < 0) sbandD = 0; if (sbandD > 11) sbandD = 11; }
+        if (it.mapClass || it.explosionShift >= 0 || it.effect != EffectSprite::Legacy) {
+            const double exactDepth = it.mapClass ? 64.0 / f : std::min(300., 64.0 / fS);
+            const int depth = int(exactDepth);
+            const bool distanceCutoff = ztReleaseEffects() ? (env != 0 || nvActive()) : doShade;
+            if (distanceCutoff && depth < 8) continue;
+            if (ztReleaseEffects() && nvActive()) sbandD = 11;
+            const double rowPx = colH(1.0) / 64.0;
+            const double columnPx = std::abs(sx(1.0, 1.0) - sx(1.0, 0.0)) / 64.0;
+            if (columnPx <= 0 || rowPx <= 0) continue;
+            const int pitch = int(std::lround(cam.pitch));
+            const double visualDepth = smooth ? exactDepth : depth;
+            const double visualPitch = it.mapClass && !smooth ? pitch : cam.pitch;
+            const double centerY = (faTransitZT() || cam.elevState != 0)
+                ? horizon + rowPx * visualDepth * (visualPitch / 64.0 + 0.5 - it.zlift)
+                : hz + rowPx * visualDepth * (0.5 - it.zlift);
+            for (int si = 0; si < it.d.count; ++si) {
+                const auto& sp = it.d.s[si];
+                int number = sp.tile;
+                bool mirror = it.variant & 1;
+                if (it.mapClass) {
+                    if (it.mapClass == 0x18) mirror = frame & 1;
+                    if (sp.anim == 1) {
+                        const int phase = frame & 3;
+                        number += phase == 1 || phase == 2;
+                        mirror = phase >= 2;
+                    } else if (sp.anim == 2 && (frame & 2)) number -= 4;
+                }
+                const size_t base = size_t(number) * 512;
+                if (base + 512 > obj.data.size()) continue;
+                if (smooth) {
+                    FractionalExtent size;
+                    if (it.mapClass) size = mapSpriteExtent(it.mapClass, si, exactDepth, cam.pitch);
+                    else if (it.explosionShift >= 0) {
+                        const double h = std::ldexp(2 * exactDepth, -it.explosionShift);
+                        size = {h, h * .5, h * .5};
+                    } else size = effectExtent(it.effect, exactDepth, it.phase);
+                    const double w = size.columns * columnPx;
+                    smoothDraw({cx - w * .5, centerY - size.aboveOrigin * rowPx, w, size.rows * rowPx},
+                               {nullptr, obj.data.data() + base, mirror}, sbandD, decClut);
+                    continue;
+                }
+                SpriteExtent extent;
+                if (it.mapClass) {
+                    extent = mapSpriteExtent(it.mapClass, si, depth, pitch);
+                } else if (it.explosionShift >= 0) {
+                    const int rows = (2 * depth) >> it.explosionShift;
+                    extent = {rows, rows / 2, rows / 2};
+                } else {
+                    extent = effectExtent(it.effect, depth, it.phase);
+                }
+                const int left = int(std::floor(cx / columnPx)) - extent.columns / 2;
+                const int top = int(std::floor(centerY / rowPx)) - extent.aboveOrigin;
+                drawSpriteTile(SW, SH, left * columnPx, top * rowPx, columnPx, rowPx, extent.columns, extent.rows, mirror,
+                    [&](int col, int row) {
+                        const size_t i = base + col * 32 + row;
+                        return i < obj.data.size() ? obj.data[i] : uint8_t(0);
+                    },
+                    put, [&](int x) { return wallCloser(x, f); },
+                    [&](int x, uint8_t pair, bool low) {
+                        if (decClut) pair = ztReleaseEffects() ? spritePair(x, sbandD, pair) : g_spriteClut().band[sbandD][pair];
+                        const uint8_t idx = low ? (pair & 15) : (pair >> 4);
+                        return wallPal.c[decClut ? idx : ramps.map(idx, band, !low, doShade)];
+                    });
+            }
+            continue;
+        }
+        // Legacy scaling for other builds and untyped effects.
+        double Sd = S, cwd = cw;
+        if (faSpriteDiscScale()) {
+            int scaleI = std::clamp(int(faSpriteScaleC() / fS), 1, 0x12c);
+            int hstep = std::max(1, (6 * scaleI) >> 4);
+            double cont = 6.0 * faSpriteScaleC() / fS / 16.0;
+            double m = cont > 0.01 ? hstep / cont : 1.0;
+            Sd = S * m; cwd = cw * m;
+        }
         for (int si = 0; si < it.d.count; ++si) {
             const DecorSprite& sp = it.d.s[si];
             uint8_t tnum = sp.tile; bool hflip = (it.variant & 1) != 0;  // ⭐worldFx-эффект (кровь): гориз.флип по $3e&1 (ZT eda0 -$6f78); level-декор variant=0
             if (sp.anim == 1) {                                       // вентилятор: 4 кадра (tile/tile+1 ± hflip)
-                int ph = (frame >> 3) & 3;
+                int ph = (ztReleaseEffects() ? frame : frame >> 3) & 3;
                 if (ph == 1 || ph == 2) tnum = sp.tile + 1;
                 hflip = (ph == 2 || ph == 3);
             } else if (sp.anim == 2) {                                // мигание: alt = tile−4
-                if ((frame >> 4) & 1) tnum = (uint8_t)(sp.tile - 4);
+                if ((frame >> (ztReleaseEffects() ? 1 : 4)) & 1) tnum = (uint8_t)(sp.tile - 4);
             }
             const double height = sp.hFrac16 * 0.0625 * Sd;          // высота (доля S, 1/16) — дискр. масштаб
             // ширина: декор — доля ширины КЛЕТКИ (cw, мир-аспект); эффекты/враги — КВАДРАТ от S (не растянуто).
@@ -1202,30 +1367,33 @@ void renderFPS(PutFn&& put, int W, int H, const Level& lvl, const Palette& wallP
     Camera cam = camIn;
     if (faCamBack()) { cam.px -= cam.dirX * 0.125; cam.py -= cam.dirY * 0.125; }
     zbuf.assign(W, 1e9);
+    if (ztReleaseEffects() && nvActive() && envMode != 3) envMode = 0;
     const bool   openTop = (envMode == 3);
     // PITCH = ВЫСОТА ГЛАЗА (не наклон! dead_ends #5/#8: наклона камеры в ZT НЕТ). Равномерный вертикальный
     // сдвиг ВСЕГО вида (стены+пол+потолок вместе через общий horizon), без перспективного наклона колонн.
     // Лестница/нокбэк/прыжок/присед → горизонт плывёт вверх/вниз. Лифт (elevState≠0) — своя ветка, не трогаем.
     const int    pitchPx = (cam.elevState != 0) ? 0 : (int)cam.pitch;
     const int    horizon = H / 2 + pitchPx;
-    const bool   doShade = (envMode != 0);      // env0 Bright — рампы не ставит (полная яркость)
-    static ShadeRamps ramps; ramps.build(meta.shadeRampData, envMode);
-    static FloorCeil fc; fc.build(meta.fcTemplateData, wallPal, envMode);  // слой пол/потолок (ROM-шаблон по env)
+    const bool   doShade = envMode != 0 && !(ztReleaseEffects() && nvActive());      // env0 Bright — рампы не ставит (полная яркость)
+    static ShadeRamps ramps; ramps.build(meta.shadeRampData, envMode, meta.assetRevision);
+    static FloorCeil fc; fc.build(meta.fcTemplateData, wallPal, envMode, meta.assetRevision);  // слой пол/потолок (ROM-шаблон по env)
 
     const double hs = faHStretch();             // гор. растяжка: ýже FOV → шире стены
     // ДАЛЬНОСТЬ ПРОРИСОВКИ (cull @0xba60): box ±dist от камеры; стены дальше → фон/градиент.
     const int camCXd = (int)cam.px, camCYd = (int)cam.py;
     const int ddist = (faDrawDist() > 0) ? faDrawDist() : drawDistForEnv(envMode);
     const Panorama* bgF = activeBg();
+    const PanoramaView panorama(cam);
+    const int bgHalfHeight = ztReleaseEffects() ? H / 2 : horizon;
     const bool skyF = (openTop && bgF && bgF->valid());
     auto colBackdrop = [&](int x_) {            // весь столбец = пол/потолок/панорама (нет стены)
         for (int y = 0; y < H; ++y) {
             bool ceil = (y < horizon);
             uint32_t c = (skyF && ceil)
-                ? bgSample(*bgF, cam.dirX, cam.dirY, cam.floor, cam.cabin, x_, W, y, horizon)
+                ? panorama.sample(*bgF, x_, W, y, bgHalfHeight)
                 : floorCeilColor(wallPal, fc, x_, y, horizon, H, W);
             if ((c & 0xFF000000u) == 0)
-                c = (bgF && bgF->valid()) ? bgSample(*bgF, cam.dirX, cam.dirY, cam.floor, cam.cabin, x_, W, y, horizon) : 0xFF000000u;
+                c = (bgF && bgF->valid()) ? panorama.sample(*bgF, x_, W, y, bgHalfHeight) : 0xFF000000u;
             put(x_, y, c);
         }
     };
@@ -1344,7 +1512,7 @@ void renderFPS(PutFn&& put, int W, int H, const Level& lvl, const Palette& wallP
         // backdrop; чёрный если фона нет). backdrop = слой пол/потолок-градиента (Plane B): idx0 градиента
         // (env3-небо) → фон. Стена тексель-0 (ОКНО) → bgAt НАПРЯМУЮ (а не градиент пола, как было).
         auto bgAt = [&](int x_, int sy) -> uint32_t {
-            return (bg && bg->valid()) ? bgSample(*bg, cam.dirX, cam.dirY, cam.floor, cam.cabin, x_, W, sy, horizon)
+            return (bg && bg->valid()) ? panorama.sample(*bg, x_, W, sy, bgHalfHeight)
                                        : 0xFF000000u;
         };
         auto backdrop = [&](int x_, int sy) -> uint32_t {     // пол/потолок-градиент (Plane B); idx0 → фон

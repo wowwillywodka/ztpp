@@ -11,7 +11,7 @@ void parseWallAnims(const Rom& rom, size_t sig, size_t animTableOff,
         uint16_t stride = rom.u16(p);
         if (stride < 6 || stride > 0x800) break;           // stride==0 → терминатор таблицы
         if (p + stride > n) break;
-        WallAnim an; an.period = rom.u8(p + 3); an.addr = p;
+        WallAnim an; an.initialCountdown = rom.u8(p + 2); an.period = rom.u8(p + 3); an.addr = p;
         uint16_t foff = rom.u16(p + 4);
         bool ok = true;
         size_t cur = foff;
@@ -97,6 +97,22 @@ void loadLevelFromRomJune(Level& lv, const Rom& rom, size_t hdr) {
             if (!t.fl && !t.x && !t.y && !t.dnF && !t.upF) break;   // нулевая запись = конец
             if (t.fl >= cnt) continue;
             lv.transitT.push_back(t);
+        }
+    }
+    // B94A4 reads the adjacent u16 at header+0x84 into $542C.  BA1AE/BA258 use that
+    // table only in episode 3 for the functional train.  Keep it data-driven: other
+    // June maps simply have an empty/invalid table.
+    lv.trainStopsT.clear();
+    {
+        size_t ts = hdr + rom.u16(hdr + 0x84);
+        if (ts + 2 <= rom.size()) {
+            int n = rom.u16(ts); if (n > 0 && n <= 0x40 && ts + 2u + (size_t)n * 5u <= rom.size()) {
+                for (int i = 0; i < n; ++i) {
+                    size_t o = ts + 2u + (size_t)i * 5u;
+                    Level::TrainStop s{rom.u8(o), rom.u8(o + 1), rom.u8(o + 2), rom.u8(o + 3), rom.u8(o + 4)};
+                    if (s.fl < cnt && s.dir >= 1 && s.dir <= 4) lv.trainStopsT.push_back(s);
+                }
+            }
         }
     }
 }

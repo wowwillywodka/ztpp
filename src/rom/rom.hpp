@@ -9,6 +9,10 @@
 #include <vector>
 #include <string>
 
+// German ZT stores the asset region (Rev A $1A0BE onwards) 60 bytes earlier.
+// Pointers read from the cartridge are already relocated.
+inline constexpr int ztGermanDataShift = 0x3c;
+
 struct Rom {
     std::vector<uint8_t> data;
 
@@ -24,6 +28,7 @@ struct Rom {
 // Используется целочисленным рендером стен (fixed-point) для бит-в-бит проекции как МД (реальные значения ROM,
 // а не round(cos·256) — отличаются на ±1). Загружается из ROM в gamedata, читается в faithful.hpp.
 int16_t* zAngLUT();     // [a*2]=cos(dirX·256), [a*2+1]=sin(dirY·256)
+const uint16_t* zRaySlopes(); // Paired unsigned 8.8 increments for vertical/horizontal grid crossings.
 bool&    zAngLUTok();
 void     loadZAngLUT(const Rom& rom, size_t base = 0x8124);   // база per-build (ZT 0x8124, ZTU 0x81E6 — контент бит-в-бит)
 

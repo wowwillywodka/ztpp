@@ -2,13 +2,104 @@
 // Тела «действий» вынесены из sound.hpp (состояние/синглтоны/структуры/SFX-карты — там, inline).
 #include "sound.hpp"
 
-namespace snd {
+#include "gems_original.hpp"
+#include "seregaz.hpp"
+#include "pcm_music.hpp"
+#include <algorithm>
 
-// Запись регистра YM2612 с тактированием (addr→24 такта→data→24 такта, иначе чип теряет запись).
-void wr(int port, int addr, int data) {
+namespace snd {
+namespace {
+bool dual = false, hasDriver = false;
+// In Rev A the input and held-view handlers both issue $1E on the first
+// update. BlastEm laser-held / pulse-held: ~9 ms apart, then about five
+// NTSC fields per update. Keep this timing on the audio clock only.
+constexpr int firstRepeat = int(NATIVE_RATE * 0.009 + 0.5);
+constexpr int repeatPeriod = int(5.0 * 3420 * 262 / (7 * 144) + 0.5);
+struct EnergySound {
+    int sample = -1, rate = 0;
+    int wait = 0, pending = 0;
+} energy;
+// Only the main thread replaces this pointer, under the audio device lock.
+std::unique_ptr<pcm::Track> track;
+int requestedEvent = -1;
+int fallbackEvent = -1;
+bool transportPaused = false;
+int chipCount() { return dual ? 2 : 1; }
+int voiceCount() { return chipCount() * 6; }
+struct Allocation {
+    int priority = 0, lastOwner = -1;
+    long released = 0;
+};
+Allocation slots[FM_VOICES];
+int alt = 0;
+// In dual mode never advance just one oscillator while programming a patch.
+// One address/data pair per native frame, with priority for changed DAC bytes.
+struct RegisterBus {
+    struct Write { uint8_t port, addr, data; };
+    std::array<Write, 4096> fifo{};
+    unsigned head = 0, tail = 0;
+    int pcm = -1;
+    void submit(int port, int addr, int data) {
+        if (tail - head < fifo.size())
+            fifo[tail++ % fifo.size()] = {uint8_t(port*2), uint8_t(addr), uint8_t(data)};
+    }
+    void render(ym3438_t& ym, bool active, int sample, long& l, long& r) {
+        Write next{};
+        bool write = true;
+        if (active && ym.dacen && pcm != sample) {
+            next = {0, 0x2a, uint8_t(sample)};
+            pcm = sample;
+        } else if (head != tail) {
+            next = fifo[head++ % fifo.size()];
+            if (!next.port && next.addr == 0x2b) pcm = -1;
+        } else write = false;
+        if (write) OPN2_Write(&ym, next.port, next.addr);
+        for (int k = 0; k < 24; ++k) {
+            if (write && k == 8) OPN2_Write(&ym, next.port + 1, next.data);
+            Bit16s b[2];
+            OPN2_Clock(&ym, b);
+            l += b[0];
+            r += b[1];
+        }
+    }
+};
+RegisterBus buses[2];
+// NTSC Mega Drive master clocks. The audio thread owns the cursor and
+// remainder. Main-thread changes are made with the SDL device locked.
+constexpr int clocksPerField = 3420 * 262;
+constexpr int clocksPerSample = 7 * 144;
+struct Speech {
+    const VoiceWord* word = nullptr;
+    VoiceScene scene = VoiceScene::Direct;
+    int remaining = 0;
+    int elapsedFields = 0;
+} speech;
+std::atomic<int> voiceId{0};
+void clearSpeechLocked() {
+    speech = {};
+    voiceId = 0;
+}
+struct MixerState {
+    double phase = 0;
+    int gateClock = 0;
+    int l0 = 0, r0 = 0, l1 = 0, r1 = 0;
+} mixer;
+}
+ym3438_t& chip(int index) { static ym3438_t chips[2]{}; return chips[index]; }
+bool usingRomDriver() { return hasDriver && !dual; }
+
+// FM indices are global. YM register addresses and key codes are local to a chip.
+static void wr(int voice, int port, int addr, int data) {
+    if (dual) {
+        buses[voice / 6].submit(port, addr, data);
+        return;
+    }
+    auto* ym = &chip(voice / 6);
     Bit16s b[2];
-    OPN2_Write(&chip(), (Bit32u)(port ? 2 : 0),       (Bit8u)addr); for (int i = 0; i < 24; ++i) OPN2_Clock(&chip(), b);
-    OPN2_Write(&chip(), (Bit32u)((port ? 2 : 0) | 1), (Bit8u)data); for (int i = 0; i < 24; ++i) OPN2_Clock(&chip(), b);
+    OPN2_Write(ym, port ? 2 : 0, addr);
+    for (int i = 0; i < 24; ++i) OPN2_Clock(ym, b);
+    OPN2_Write(ym, port ? 3 : 1, data);
+    for (int i = 0; i < 24; ++i) OPN2_Clock(ym, b);
 }
 
 FmPatch decodeFmPatch(const uint8_t* p) {
@@ -55,9 +146,12 @@ void noteToFnum(double note, int& block, int& fnum) {
 
 void loadPatch(int ch, const FmPatch& fp) {
     int part, cofs, keych; chAddr(ch, part, cofs, keych);
+    if (fp.lfo & 8) wr(ch, 0, 0x22, fp.lfo);
+    wr(ch, part, 0xB0 + cofs, fp.B0);
+    wr(ch, part, 0xB4 + cofs, fp.B4);
     for (int op = 0; op < 4; ++op) { int base = opOffset()[op] + cofs;
-        for (int r = 0; r < 7; ++r) wr(part, opRegList()[r] + base, fp.op[op][r]); }
-    wr(part, 0xB0 + cofs, fp.B0); wr(part, 0xB4 + cofs, fp.B4); wr(0, 0x22, fp.lfo);
+        for (int r = 0; r < 7; ++r) wr(ch, part, opRegList()[r] + base, fp.op[op][r]); }
+
 }
 
 // ── GEMS-СЕКВЕНСЕР (МУЗЫКА): порт mdgfx/gems_player.py (реалтайм, в аудио-потоке) ──
@@ -67,7 +161,7 @@ void gemsLoadPatchVoice(int v, int patchIdx) {
 }
 void gemsKeyOffVoice(int v) {
     int part, cofs, keych; chAddr(v, part, cofs, keych); (void)part; (void)cofs;
-    wr(0, 0x28, keych);
+    wr(v, 0, 0x28, keych);
 }
 // ⭐ЖЁСТКОЕ ГЛУШЕНИЕ голоса (только СТОП/ПАУЗА): GEMS-патчи с Release Rate=0 НЕ глохнут по key-off —
 // оператор висит на sustain вечно («залипшие ноты», юзер: музыка эп3 при паузе/победе над боссом,
@@ -75,12 +169,16 @@ void gemsKeyOffVoice(int v) {
 // мгновенное затухание, затем key-off. Патч порчен → вызывающий сбрасывает кэш m.voice[].patch.
 void gemsHardKillVoice(int v) {
     int part, cofs, keych; chAddr(v, part, cofs, keych);
-    for (int op = 0; op < 4; ++op) wr(part, 0x80 + opOffset()[op] + cofs, 0xFF);
-    wr(0, 0x28, keych);
+    for (int op = 0; op < 4; ++op) wr(v, part, 0x80 + opOffset()[op] + cofs, 0xFF);
+    wr(v, 0, 0x28, keych);
 }
 void noiseOnRaw(int patchIdx);   // fwd (тело ниже, у playNoise) — нойз-перкуссия музыки из аудио-потока
-void dacStartRaw(int s);         // fwd (тело ниже) — единственный DAC-голос, лочит FM-голос 5
-long* chanReleased() { static long r[6] = {0,0,0,0,0,0}; return r; }   // такт освобождения канала (ROM +6 «возраст»)
+static void dacStartRaw(int sample, bool speech = false, int rate = 4, bool retrigger = false);
+
+static void repeatEnergySound() {
+    dacStartRaw(energy.sample, false, energy.rate, true);
+    energy.wait = repeatPeriod;
+}
 // PSG ТОН (музыка): note-on — алло 3 голосов (свободный/чужой в release/кража), ADSR из psgInsts()[patch].
 void psgMusNoteOn(int chIdx, int note, int patch, int chanVol) {
     PsgTone* T = psgTones();
@@ -107,55 +205,67 @@ void psgMusRelease(int v) { if (v >= 0 && v < 3 && psgTones()[v].active) { psgTo
 void gemsFreeVoice(GemsMusic& m, int v, bool keyoff) {
     if (m.voice[v].owner < 0) return;
     if (keyoff) gemsKeyOffVoice(v);
-    voiceLastOwner()[v] = m.voice[v].owner;
-    m.voice[v].owner = -1; chanPrio()[v] = 0; chanReleased()[v] = m.tick;
+    slots[v].lastOwner = m.voice[v].owner;
+    m.voice[v].owner = -1; slots[v].priority = 0; slots[v].released = nativeClock();
 }
 void gemsNoteOffCh(GemsMusic& m, GemsChan& c) {           // PSG-тон (FM гасится ПО ГОЛОСАМ в gemsTick)
     (void)m;
     if (c.psgV >= 0) { psgMusRelease(c.psgV); c.psgV = -1; c.note = -1; }
 }
-// ⭐GEMS-АЛЛОКАТОР (Z80 $17e2, сверен построчно 2026-07-17): общий для музыки и SFX. Возврат −1 = ОТКАЗ.
-// Порядок сканирования записей ROM: phys 0,1,4,5,6,2 = порт-голоса 0,1,3,4,5,2 (тай-брейки решает ПЕРВЫЙ).
-// (1) СВОБОДНЫЙ голос, чей последний владелец == запросивший, берётся сразу (own-reuse ПОСЛЕ релиза);
-// (2) иначе свободный с min возрастом (+6: давнее всех освобождён — релиз отзвучал, срез неслышен);
-// (3) свободных нет → кража у занятого с МИН. приоритетом, если reqPrio >= него; (4) иначе ОТКАЗ.
-// Пока DAC играет PCM, голос 5 (phys6) исключён совсем (бит5 записи $17b1).
-// ⭐ПРИОРИТЕТЫ РАВНЫ (68k c6106): рассылка таблицы приоритетов {ch13/14=1, ch15=2, ch12=3} ВЫРЕЗАНА из
-// кода (jsr удалён, таблица c6146 мёртвая), Z80-RAM за драйвером занулён → ВСЕ каналы prio 0. Музыка
-// крадёт у SFX и наоборот; отказов в ZT не бывает; жертву при равных решает порядок сканирования.
-static const int MUS_PRIO = 1, SFX_PRIO = 1;
-static const int VOICE_ORDER[6] = {0, 1, 3, 4, 5, 2};
+// The single-chip fallback for other ROM layouts retains GEMS scan order.
+static constexpr int MUS_PRIO = 1, SFX_PRIO = 1;
+static constexpr int order[] = {0, 1, 3, 4, 5, 2};
+
+static void evict(int v) {
+    if (music().voice[v].owner >= 0) gemsFreeVoice(music(), v, true);
+    if (fmv()[v].active) gemsKeyOffVoice(v);
+    fmv()[v] = {};
+    music().voice[v] = {};
+    slots[v] = {0, -1, nativeClock()};
+}
+
 int gemsAllocFm(int reqPrio, int ownerId) {
-    GemsMusic& m = music();
-    int best = -1; long bl = 0;
-    for (int i = 0; i < 6; ++i) { int v = VOICE_ORDER[i];
-        if (v == 5 && dacLocked()) continue;                            // бит5: голос за DAC
-        bool busy = fmv()[v].active || m.voice[v].owner >= 0;
-        if (busy) continue;
-        if (voiceLastOwner()[v] == ownerId) return v;                   // (1) свой голос — сразу
-        long l = chanReleased()[v];
-        if (best < 0 || l < bl) { best = v; bl = l; }                   // (2) строгий <: тай-брейк первому
+    const bool effect = ownerId >= GEMS_MAX_CH;
+    int best = -1, victim = -1, bestRank = 99, victimRank = 99;
+    long oldest = 0;
+    for (int i = 0; i < voiceCount(); ++i) {
+        const int bank = i / 6, v = bank * 6 + order[i % 6];
+        if (v % 6 == 5 && dacv()[bank].active) continue;
+        const bool sfx = fmv()[v].active;
+        if (!sfx && music().voice[v].owner < 0) {
+            // Reserve both DAC-capable channels until all ten other voices are occupied.
+            int rank = dual ? (v % 6 == 5 ? 4 : 0) + (bank != int(effect) ? 2 : 0) : 0;
+            if (slots[v].lastOwner != ownerId) ++rank;
+            if (best < 0 || rank < bestRank || (rank == bestRank && slots[v].released < slots[best].released)) {
+                best = v;
+                bestRank = rank;
+            }
+        } else {
+            // At saturation effects can displace an old effect, never a music note.
+            if (dual && effect && !sfx) continue;
+            if (!dual && reqPrio < slots[v].priority) continue;
+            int rank = dual ? (sfx ? 0 : 1) : slots[v].priority;
+            long age = sfx ? fmv()[v].started : music().voice[v].last;
+            if (rank < victimRank || (dual && rank == victimRank && age < oldest)) {
+                victimRank = rank;
+                oldest = age;
+                victim = v;
+            }
+        }
     }
     if (best >= 0) return best;
-    int mn = -1, mp = 0x7F + 1;
-    for (int i = 0; i < 6; ++i) { int v = VOICE_ORDER[i];
-        if (v == 5 && dacLocked()) continue;
-        if (chanPrio()[v] > 0 && chanPrio()[v] < mp) { mp = chanPrio()[v]; mn = v; } }
-    if (mn < 0 || reqPrio < mp) return -1;                              // (4) ОТКАЗ (GEMS: звук не играет)
-    // (3) кража: key-off у владельца (музыка или SFX)
-    if (m.voice[mn].owner >= 0) { gemsFreeVoice(m, mn, true); m.voice[mn].patch = -1; m.voice[mn].vol = -1; }
-    if (fmv()[mn].active) { int part, cofs, keych; chAddr(mn, part, cofs, keych); (void)part; (void)cofs;
-        wr(0, 0x28, keych); fmv()[mn].active = false; voiceLastOwner()[mn] = -1; }
-    return mn;
+    if (victim >= 0) evict(victim);
+    return victim;
 }
+
 void gemsNoteOn(GemsMusic& m, int chIdx, int note) {
     GemsChan& c = m.ch[chIdx];
     int v = gemsAllocFm(MUS_PRIO, chIdx);
     if (v < 0) return;                                                  // отказ: нота музыки пропускается
-    m.voice[v].owner = chIdx; m.voice[v].last = m.tick; chanPrio()[v] = MUS_PRIO; c.voice = v;
+    m.voice[v].owner = chIdx; m.voice[v].last = nativeClock(); slots[v].priority = MUS_PRIO; c.voice = v;
     int part, cofs, keych; chAddr(v, part, cofs, keych);
     const FmPatch* fp = (c.patch >= 0 && c.patch < (int)patches().size() && patches()[c.patch].ok) ? &patches()[c.patch] : nullptr;
-    if (m.voice[v].patch != c.patch) { gemsLoadPatchVoice(v, c.patch); m.voice[v].patch = c.patch; m.voice[v].vol = -1; }
+    if (m.voice[v].patch != c.patch || (fp && (fp->lfo & 8))) { gemsLoadPatchVoice(v, c.patch); m.voice[v].patch = c.patch; m.voice[v].vol = -1; }
     if (fp && m.voice[v].vol != c.volume) {                            // ⭐громкость GEMS: c.volume = АТТЕНЮАЦИЯ (0=полная;
         uint8_t car = algCarriers()[fp->alg];                          //  данные 0x72/05 в треках = 0..40). Z80 15f3 мультипликатив:
         int att = c.volume; if (att < 0) att = 0; if (att > 0x7F) att = 0x7F;   //  loud_final = loud − (loud·2·att>>8); TL = 0x7F − loud_final
@@ -164,14 +274,14 @@ void gemsNoteOn(GemsMusic& m, int chIdx, int note) {
             int lf = loud - ((loud * 2 * att) >> 8); if (lf < 0) lf = 0;
             int tl = 0x7F - lf;
             if (tl > 0x7F) tl = 0x7F; if (tl < 0) tl = 0;
-            wr(part, 0x40 + opOffset()[op] + cofs, tl);
+            wr(v, part, 0x40 + opOffset()[op] + cofs, tl);
         }
         m.voice[v].vol = c.volume;
     }
     int block, fnum; gemsNoteToFnum(note, block, fnum);                // ⭐ROM-таблица $116a (transpose не нужен)
-    wr(part, 0xA4 + cofs, (block << 3) | (fnum >> 8));
-    wr(part, 0xA0 + cofs, fnum & 0xFF);
-    wr(0, 0x28, (((fp ? fp->key : 0xF) & 0xF) << 4) | keych);
+    wr(v, part, 0xA4 + cofs, (block << 3) | (fnum >> 8));
+    wr(v, part, 0xA0 + cofs, fnum & 0xFF);
+    wr(v, 0, 0x28, (((fp ? fp->key : 0xF) & 0xF) << 4) | keych);
     c.note = note;
 }
 void gemsDelayAdd(GemsChan& c) { c.wait = c.delayv; c.wasdelay = c.wasduration = false; }
@@ -250,19 +360,27 @@ void gemsAdvance(GemsMusic& m, int chIdx) {
 }
 // Один GEMS-тик музыки (вызывается из genNative по темпу).
 void gemsTick(GemsMusic& m) {
-    for (int i = 0; i < m.nch; ++i) if (!m.ch[i].done) gemsAdvance(m, i);
+    // GEMS services duration counters before advancing tracks ($08F7).
     // key-off ПО ГОЛОСАМ (ROM 0806/0828: длительность на записи голоса, канал может уже играть следующую ноту)
-    for (int v = 0; v < 6; ++v) if (m.voice[v].owner >= 0 && m.tick >= m.voice[v].off) gemsFreeVoice(m, v, true);
+    for (int v = 0; v < voiceCount(); ++v) if (m.voice[v].owner >= 0 && m.tick >= m.voice[v].off) gemsFreeVoice(m, v, true);
     for (int i = 0; i < m.nch; ++i) { GemsChan& c = m.ch[i];
         if (c.noteOff >= 0 && m.tick >= c.noteOff) { gemsNoteOffCh(m, c); c.noteOff = -1; } }   // PSG
+    for (int i = 0; i < m.nch; ++i) if (!m.ch[i].done) gemsAdvance(m, i);
     for (int i = 0; i < m.nch; ++i) if (m.ch[i].wait > 0) --m.ch[i].wait;
     ++m.tick;
 }
 // Стоп: снять все ноты музыки (вызывать под LockAudioDevice).
 void musicStopLocked() {
+    if (usingRomDriver()) {
+        auto& m = music();
+        if (m.active) original::stop(m.song);
+        m.active = m.paused = false;
+        m.song = -1;
+        return;
+    }
     for (int i = 0; i < 3; ++i) { psgTones()[i].active = false; psgTones()[i].owner = -1; }
     GemsMusic& m = music();
-    for (int v = 0; v < 6; ++v) { gemsFreeVoice(m, v, false); voiceLastOwner()[v] = -1;
+    for (int v = 0; v < voiceCount(); ++v) { gemsFreeVoice(m, v, false); slots[v].lastOwner = -1;
         if (!fmv()[v].active) gemsHardKillVoice(v);   // ⭐HARD-KILL: key-off не глушит патчи с RR=0 (залипание)
         m.voice[v].patch = -1; m.voice[v].vol = -1;   //   патч порчен (RR=15) → форс перезагрузки при след. ноте
     }
@@ -270,39 +388,129 @@ void musicStopLocked() {
     m.active = false; m.paused = false; m.song = -1;
 }
 
+// The VBlank interrupt decrements the timer. Only the next HUD service
+// ($1E2CC / $1EC94, BPL) can advance to another word. Model those visits
+// on the audio clock, independent of the port's simulation and rendering.
+// Reference intervals are from NTSC BlastEm runs. The real 68k loop can
+// vary with scene load, so these reproduce representative visits.
+static int nextVoiceService(VoiceScene scene, int expired) {
+    auto roundUp = [](int n, int step) { return ((n + step - 1) / step) * step; };
+    switch (scene) {
+        case VoiceScene::Direct: return expired;
+        case VoiceScene::Gameplay: return roundUp(expired, 5);
+        case VoiceScene::LiftStart:
+            // First two updates at 5 fields, then the moving cabin at 7.
+            return expired <= 10 ? roundUp(expired, 5) : 10 + roundUp(expired - 10, 7);
+        case VoiceScene::Transit: return roundUp(expired, 7);
+        case VoiceScene::Subway: return roundUp(expired, 6);
+        case VoiceScene::SubwayFirstDescent:
+        case VoiceScene::SubwayFirstAscent: {
+            // Alternating short/long service intervals on the first subway
+            // stairs. Offsets from the first PlayQueuedSound, in VBlanks.
+            static constexpr int down[] = {2,8,14,22,24,31,33,40,42,49,51,58,60,67,69,76,78,85,87,94};
+            static constexpr int up[]   = {2,9,11,18,20,27,29,36,38,45,47,55,57,66,68,70,78,80,88,90};
+            const auto& visits = scene == VoiceScene::SubwayFirstDescent ? down : up;
+            for (int visit : visits) if (visit >= expired) return visit;
+            return roundUp(expired, 6);
+        }
+    }
+    return expired;
+}
+
+static void issueWordLocked() {
+    const auto word = *speech.word;
+    if (!word.id) {
+        clearSpeechLocked();
+        return;
+    }
+    voiceId = word.id;
+    const int next = nextVoiceService(speech.scene, speech.elapsedFields + word.dur + 1);
+    speech.remaining += (next - speech.elapsedFields) * clocksPerField;
+    speech.elapsedFields = next;
+    if (!soundOn() || (!dual && dacGateVbl() > 0) || word.id >= sfxTable().size()) return;
+    const auto& d = sfxTable()[word.id];
+    if (d.type == 3) dacStartRaw(dacSampleIdx(d), true, d.p2);
+}
+
 // ── ГЕНЕРАЦИЯ ОДНОГО НАТИВНОГО СЭМПЛА (аудио-поток) ──
 void genNative(int& outL, int& outR) {
     long t = ++nativeClock();
-    // МУЗЫКА: GEMS-тик по темпу (1 тик = 2.5/tempo сек → NATIVE_RATE*2.5/tempo сэмплов)
-    { GemsMusic& m = music();
-      if (m.active && !m.paused) {                            // ⭐пауза (cmd 0x0D): секвенсер заморожен
-          m.acc -= 1.0;
-          if (m.acc <= 0.0) { gemsTick(m); m.acc += NATIVE_RATE * 2.5 / (m.tempo < 1 ? 1 : m.tempo); }
-      } }
-    // FM SFX: расписание key-off / освобождение голоса
-    for (int i = 0; i < FM_SFX_CH; ++i) { FmVoice& v = fmv()[i]; if (!v.active) continue;
-        int part, cofs, keych; chAddr(v.ch, part, cofs, keych);
-        if (v.keyOff && t >= v.keyOff) { wr(0, 0x28, keych); v.keyOff = 0; }   // key-off (маска операторов 0)
-        if (t >= v.freeAt) { v.active = false; chanPrio()[v.ch] = 0; chanReleased()[v.ch] = music().tick; }
+    mixer.gateClock += clocksPerSample;
+    if (mixer.gateClock >= clocksPerField) {
+        mixer.gateClock -= clocksPerField;
+        int gate = dacGateVbl().load();
+        while (gate > 0 && !dacGateVbl().compare_exchange_weak(gate, gate - 1)) {}
     }
-    // DAC PCM: ОДИН голос (ROM: GEMS имеет единственный DAC-канал, новый сэмпл крадёт его)
-    int dacActive = 0, dacByte = 0x80;                        // центр = тишина
-    { DacVoice& d = dacv()[0];
-      if (d.active) {
-          size_t idx = (size_t)d.pos;
-          if (idx >= d.s->pcm.size()) d.active = false;
-          else { dacByte = d.s->pcm[idx]; d.pos += d.step; dacActive = 1; }
-      } }
-    // ⭐$2B ДИНАМИЧЕСКИ (ROM): DAC включён ТОЛЬКО пока PCM играет — иначе FM ch6 (голос 5) глушится!
-    if (dacActive && !dacOn())  { wr(0, 0x2B, 0x80); dacOn() = true; }
-    if (!dacActive && dacOn())  { wr(0, 0x2B, 0x00); dacOn() = false;
-        if (dacLocked()) { dacLocked() = false; chanReleased()[5] = music().tick; } }   // снять бит5-лок голоса 5
-    // 24 такта чипа = один сэмпл, с впис. DAC-записью (addr/data разнесены тактами для консумации FIFO)
-    Bit16s b[2]; long l = 0, r = 0; int s = 0;
-    OPN2_Write(&chip(), 0, 0x2A);                             // DAC addr
-    for (; s < 12; ++s) { OPN2_Clock(&chip(), b); l += b[0]; r += b[1]; }
-    OPN2_Write(&chip(), 1, (Bit8u)dacByte);                  // DAC data
-    for (; s < 24; ++s) { OPN2_Clock(&chip(), b); l += b[0]; r += b[1]; }
+    if (speech.word) {
+        if (speech.remaining <= 0) {
+            ++speech.word;
+            issueWordLocked();
+        }
+        if (speech.word) speech.remaining -= clocksPerSample;
+    }
+    if (energy.wait && --energy.wait == 0 && energy.pending) {
+        --energy.pending;
+        if (soundOn()) repeatEnergySound();
+        else energy = {};
+    }
+    if (usingRomDriver()) {
+        original::render(outL, outR);
+        return;
+    }
+    auto& m = music();
+    if (m.active && !m.paused && hasDriver) {
+        // Match Rev A's NTSC IRQ and 8.8 tempo accumulator in Dual.
+        m.acc += 144 * 7;
+        if (m.acc >= 3420 * 262) {
+            m.acc -= 3420 * 262;
+            m.fraction += (m.tempo * 436) >> 8;
+            while (m.fraction >= 256) {
+                m.fraction -= 256;
+                gemsTick(m);
+            }
+        }
+    } else if (m.active && !m.paused && --m.acc <= 0.0) {
+        gemsTick(m);
+        m.acc += NATIVE_RATE * 2.5 / std::max(m.tempo, 1);
+    }
+    for (int i = 0; i < voiceCount(); ++i) {
+        FmVoice& v = fmv()[i];
+        if (!v.active) continue;
+        if (v.keyOff && t >= v.keyOff) { gemsKeyOffVoice(i); v.keyOff = 0; }
+        if (t >= v.freeAt) {
+            v.active = false;
+            slots[i].priority = 0;
+            slots[i].released = t;
+        }
+    }
+    long l = 0, r = 0;
+    for (int i = 0; i < chipCount(); ++i) {
+        auto& d = dacv()[i];
+        int sample = 0x80;
+        if (d.active && size_t(d.pos) >= d.s->pcm.size()) d.active = false;
+        if (d.active) {
+            sample = d.s->pcm[size_t(d.pos)];
+            d.pos += d.step;
+        }
+        if (d.enabled != d.active) {
+            wr(i * 6, 0, 0x2b, d.active ? 0x80 : 0);
+            d.enabled = d.active;
+            if (!d.enabled) slots[i * 6 + 5].released = t;
+        }
+        if (dual) {
+            buses[i].render(chip(i), d.active, sample, l, r);
+            continue;
+        }
+        auto* ym = &chip(i);
+        Bit16s b[2];
+        OPN2_Write(ym, 0, 0x2a);
+        for (int k = 0; k < 24; ++k) {
+            if (k == 12) OPN2_Write(ym, 1, sample);
+            OPN2_Clock(ym, b);
+            l += b[0];
+            r += b[1];
+        }
+    }
     // ⭐PSG ТОНА МУЗЫКИ (SN76489 ch0-2 + GEMS ADSR psg_service): меандр, огибающая на noiseEnvHz (60 Гц)
     for (int tv = 0; tv < 3; ++tv) { PsgTone& t = psgTones()[tv];
         if (!t.active) continue;
@@ -369,23 +577,32 @@ void genNative(int& outL, int& outR) {
 void mix(void*, Uint8* stream, int len) {
     int16_t* out = (int16_t*)stream;
     int frames = len / (int)(2 * sizeof(int16_t));            // стерео S16
-    // ⭐DAC-гейт: декремент 60 Гц как VBLANK ROM (subq @0xAB4/0xADA) — тикает и при мьюте
-    { static double acc = 0.0; acc += frames * 60.0 / (double)devRate();
-      int n = (int)acc; if (n > 0) { acc -= n; int& g = dacGateVbl(); g -= n; if (g < 0) g = 0; } }
-    double vol = soundOn() ? soundVolume() * 14.0 : 0.0;
-    static double phase = 0.0; static int n0L = 0, n0R = 0, n1L = 0, n1R = 0;
+    const double master = soundOn() ? soundVolume().load() : 0.0;
+    double vol = master * (dual ? 9.9 : 14.0);
+    auto& phase = mixer.phase;
+    auto& n0L = mixer.l0;
+    auto& n0R = mixer.r0;
+    auto& n1L = mixer.l1;
+    auto& n1R = mixer.r1;
     const double ratio = NATIVE_RATE / (double)devRate();
-    if (vol <= 0.0) { for (int i = 0; i < frames * 2; ++i) out[i] = 0; return; }
+
     for (int f = 0; f < frames; ++f) {
         while (phase >= 1.0) { n0L = n1L; n0R = n1R; genNative(n1L, n1R); phase -= 1.0; }
         double fr = phase;
         int L = (int)((n0L * (1.0 - fr) + n1L * fr) * vol);
         int R = (int)((n0R * (1.0 - fr) + n1R * fr) * vol);
+        int peak = std::max(std::abs(L), std::abs(R));
+        if (dual && peak > 28000) {
+            double gain = (28000.0 + 4767.0 * std::tanh((peak - 28000) / 4767.0)) / peak;
+            L = int(L * gain);
+            R = int(R * gain);
+        }
         if (L > 32767) L = 32767; if (L < -32768) L = -32768;
         if (R > 32767) R = 32767; if (R < -32768) R = -32768;
         out[2 * f] = (int16_t)L; out[2 * f + 1] = (int16_t)R;
         phase += ratio;
     }
+    if (track && !transportPaused) track->mix(out, frames, master * pcmMusicVolume().load());
 }
 
 // ⭐ПЕРФ-ДИАГНОСТИКА СТАТТЕРОВ: SDL_LockAudioDevice из главного потока ЖДЁТ конца аудио-коллбека
@@ -401,31 +618,121 @@ static void lockDev() {
 }
 
 // ── ВОСПРОИЗВЕДЕНИЕ ──
-void play(int id) {
-    if (!soundOn() || !dev() || id < 0 || id >= (int)samples().size()) return;
+// Two independent DACs. Speech always replaces its previous word, but an
+// effect may only replace another effect. Prefer a free FM6 before evicting FM.
+static void dacStartRaw(int s, bool speech, int rate, bool retrigger) {
+    if (s < 0 || s >= count() || samples()[s].pcm.empty()) return;
+    if (usingRomDriver()) {
+        original::pcm((s + 48) % 96, rate);
+        return;
+    }
+    int pick = -1, best = 99;
+    for (int i = 0; i < chipCount(); ++i) {
+        const auto& d = dacv()[i];
+        if (d.active && d.speech && !speech && dual) continue;
+        // Both ZT energy cues restart the same stream. A free second DAC
+        // must stay available for independent effects or speech.
+        if (retrigger && d.active && !d.speech && d.s == &samples()[s]) {
+            pick = i;
+            break;
+        }
+        int fm = i * 6 + 5;
+        int rank = (i != (speech ? 0 : 1)) + (music().voice[fm].owner >= 0 ? 4 : fmv()[fm].active ? 2 : 0);
+        if (d.active) rank = d.speech ? -1 : 8;
+        if (pick < 0 || rank < best || (rank == best && d.started < dacv()[pick].started)) {
+            best = rank;
+            pick = i;
+        }
+    }
+    if (pick < 0) return;
+    auto& d = dacv()[pick];
+    if (!d.active) {
+        evict(pick * 6 + 5);
+        // DAC shares FM6 panning. Restore both speakers after any panned FM patch.
+        wr(pick * 6, 1, 0xb6, 0xc0);
+    }
+    d.s = &samples()[s];
+    d.pos = 0;
+    d.step = (rate == 4 || rate <= 0) ? d.s->rate / NATIVE_RATE : 1.0 / rate;
+    d.active = true;
+    d.speech = speech;
+    d.started = nativeClock();
+}
+
+int currentVoiceId() { return voiceId.load(); }
+
+void startVoice(const VoiceWord* words, VoiceScene scene) {
+    if (!words || !words->id || !voiceOn() || !soundOn() || !dev() || voiceBusy()) return;
     lockDev();
-    dacStartRaw(id);
+    speech = {words, scene};
+    issueWordLocked();
     SDL_UnlockAudioDevice(dev());
 }
-// ROM dac_note_on ($12f9): единственный DAC-канал GEMS — новый PCM КРАДЁТ играющий; на время PCM
-// FM-голос 5 (phys6) отбирается у музыки/SFX и лочится (бит5 записи $17b1) — DAC глушит FM ch6.
-void dacStartRaw(int s) {
-    if (s < 0 || s >= (int)samples().size() || samples()[s].pcm.empty()) return;
-    GemsMusic& m = music();
-    if (!dacLocked()) {
-        if (m.voice[5].owner >= 0) { gemsFreeVoice(m, 5, true); m.voice[5].patch = -1; m.voice[5].vol = -1; }
-        if (fmv()[5].active) { int part, cofs, keych; chAddr(5, part, cofs, keych); (void)part; (void)cofs;
-            wr(0, 0x28, keych); fmv()[5].active = false; voiceLastOwner()[5] = -1; }
-        dacLocked() = true;
-    }
-    DacVoice& d = dacv()[0];
-    d.s = &samples()[s]; d.pos = 0; d.step = d.s->rate / NATIVE_RATE; d.active = true;
+
+void stopVoice() {
+    if (!dev() || !voiceBusy()) return;
+    lockDev();
+    clearSpeechLocked();
+    SDL_UnlockAudioDevice(dev());
 }
+
+void playZtEnergyShot(Ev event, EnergyCue cue) {
+    if (!dev() || (event != SFX_LASER && event != SFX_PULSE)) return;
+    const int id = evMap()[event];
+    if (id < 0 || id >= sfxCount()) return;
+    const auto& desc = sfxTable()[id];
+    if (desc.type != 2) {
+        playSfxForce(id, 0x0f);
+        return;
+    }
+    // Apply the 68k voice/VBlank gates when the game issues the event.
+    // Only the DAC start is deferred, never the game or HUD state.
+    const int sample = dacSampleIdx(desc);
+    lockDev();
+    if (!dual) {
+        clearSpeechLocked();
+        dacGateVbl() = 0x0f;
+    }
+    if (!soundOn()) {
+        energy = {};
+    } else if (cue == EnergyCue::Press) {
+        energy = {sample, desc.p2, firstRepeat, 0};
+        dacStartRaw(sample, false, desc.p2, true);
+    } else if (!energy.wait || energy.sample != sample) {
+        energy = {sample, desc.p2};
+        repeatEnergySound();
+    } else {
+        // Preserve the three finite pulse repeats even on a catch-up frame.
+        // Continuous laser requests coalesce, so releasing cannot leave a backlog.
+        energy.pending = std::min(energy.pending + 1, event == SFX_PULSE ? 3 : 1);
+    }
+    SDL_UnlockAudioDevice(dev());
+}
+
+static void playSample(int id, bool speech, int rate, bool retrigger = false) {
+    if (!soundOn() || !dev()) return;
+    lockDev();
+    dacStartRaw(id, speech, rate, retrigger);
+    SDL_UnlockAudioDevice(dev());
+}
+void play(int id) { playSample(id, false, 4); }
+
+// Other builds and the sound test issue direct events without the Rev A
+// held-view timing. Keep the same single-stream rule for their energy sample.
+static bool playDacEvent(int id, const SfxDesc& d) {
+    const int sample = dacSampleIdx(d);
+    if (sample < 0 || sample >= count()) return false;
+    const bool retrigger = d.type == 2 && (id == evMap()[SFX_LASER] || id == evMap()[SFX_PULSE]);
+    playSample(sample, d.type == 3, d.p2, retrigger);
+    return true;
+}
+
 // ЯДРО без лока (зов из аудио-потока секвенсером ИЛИ под локом из playNoise)
 void playNoise(int patchIdx) {
     if (!soundOn() || !dev()) return;
     lockDev();
-    noiseOnRaw(patchIdx);
+    if (usingRomDriver()) original::instrument(patchIdx < 0 ? 55 : patchIdx, 0);
+    else noiseOnRaw(patchIdx);
     SDL_UnlockAudioDevice(dev());
 }
 void noiseOnRaw(int patchIdx) {
@@ -455,29 +762,32 @@ void playFm(int patchIdx, int note, double hold, double tail) {
     if (!soundOn() || !dev() || patchIdx < 0 || patchIdx >= (int)patches().size()) return;
     const FmPatch& fp = patches()[patchIdx]; if (!fp.ok) return;
     lockDev();
-    // ⭐АЛЬТЕРНАТОР SFX (68k c61c6/c6220): FM-SFX идут на ДВА выделенных GEMS-канала 0xD/0xE попеременно
-    // ($FF270A), с note-off ПРЕДЫДУЩЕЙ ноты канала перед новой (cmd1) — хвост звенит до следующего-через-
-    // один SFX. Каналы зарезервированы от музыки (cmd 0x1C бит5), но ГОЛОСА — общий пул с равным prio.
-    static int alt = 0; static int slotVoice[2] = {-1, -1};
-    alt ^= 1; int slotOwner = 13 + alt;                       // владельцы = GEMS-каналы 13/14
-    if (slotVoice[alt] >= 0) { FmVoice& pv = fmv()[slotVoice[alt]];
-        if (pv.active && voiceLastOwner()[slotVoice[alt]] == slotOwner) {   // note-off прежней ноты слота
-            int pp, pc, pk; chAddr(pv.ch, pp, pc, pk); (void)pp; (void)pc;
-            wr(0, 0x28, pk); pv.active = false; pv.keyOff = 0;
-            chanReleased()[pv.ch] = music().tick;
-        }
-        slotVoice[alt] = -1; }
-    int pick = gemsAllocFm(SFX_PRIO, slotOwner);              // own-reuse: слот липнет к своему голосу
-    if (pick < 0) { SDL_UnlockAudioDevice(dev()); return; }   // отказ (в ZT при равных prio недостижим)
+    if (usingRomDriver()) {
+        original::instrument(patchIdx, std::clamp(note - 12, 0, 95));
+        SDL_UnlockAudioDevice(dev());
+        return;
+    }
+    int owner = GEMS_MAX_CH + patchIdx;
+    if (!dual) {
+        alt ^= 1;
+        owner = 13 + alt;
+        for (int i = 0; i < 6; ++i)
+            if (fmv()[i].active && slots[i].lastOwner == owner) evict(i);
+    }
+    int pick = gemsAllocFm(SFX_PRIO, owner);
+    if (pick < 0) { SDL_UnlockAudioDevice(dev()); return; }
     FmVoice& v = fmv()[pick]; v.ch = pick;
-    int part, cofs, keych; chAddr(v.ch, part, cofs, keych);
-    chanPrio()[pick] = SFX_PRIO; voiceLastOwner()[pick] = slotOwner; slotVoice[alt] = pick;
+    int part, cofs, keych; chAddr(pick, part, cofs, keych);
+    slots[pick].priority = SFX_PRIO;
+    slots[pick].lastOwner = owner;
     music().voice[pick].patch = -1; music().voice[pick].vol = -1;   // инвалидировать патч-кеш музыки (канал перегружен)
     loadPatch(v.ch, fp);
-    int block, fnum; noteToFnum(note, block, fnum);
-    wr(part, 0xA4 + cofs, (block << 3) | (fnum >> 8));
-    wr(part, 0xA0 + cofs, fnum & 0xFF);
-    wr(0, 0x28, ((fp.key & 0xF) << 4) | keych);              // key-on (маска операторов из патча)
+    int block, fnum;
+    if (hasDriver) gemsNoteToFnum(note - 12, block, fnum);
+    else noteToFnum(note, block, fnum);
+    wr(pick, part, 0xA4 + cofs, (block << 3) | (fnum >> 8));
+    wr(pick, part, 0xA0 + cofs, fnum & 0xFF);
+    wr(pick, 0, 0x28, ((fp.key & 0xF) << 4) | keych);              // key-on (маска операторов из патча)
     long t = nativeClock();
     v.active = true; v.patch = patchIdx; v.started = t;
     v.keyOff = t + (long)(hold * NATIVE_RATE);
@@ -487,20 +797,39 @@ void playFm(int patchIdx, int note, double hold, double tail) {
 }
 
 // ── МУЗЫКА ──
-void musicStop() { if (!dev()) return; lockDev(); musicStopLocked(); SDL_UnlockAudioDevice(dev()); }
-// ⭐ПАУЗА (ROM GEMS cmd 0x0D sustain-all / 0x0C resume-all, 68k-обёртки c6344/c633a: пауза игры):
+int musicEvent() { return requestedEvent; }
+bool playingPcm() { return bool(track); }
+int musicCurrent() {
+    if (track) return sfxTable()[requestedEvent].p1;
+    return music().active ? music().song : -1;
+}
+
+void musicStop() {
+    requestedEvent = -1;
+    if (!dev()) return;
+    lockDev();
+    auto old = std::move(track);
+    musicStopLocked();
+    SDL_UnlockAudioDevice(dev());
+}
+// ⭐ПАУЗА (ROM GEMS cmd 0x0C pause-all / 0x0D resume-all, 68k-обёртки c6344/c633a: пауза игры):
 // секвенции замирают (SET4), звучащие ноты глушатся, позиции/тик сохранены — resume продолжает с места.
 void musicSetPaused(bool p) {
     if (!dev()) return;
     lockDev();
+    transportPaused = p;
+    if (p) energy = {};
     GemsMusic& m = music();
-    if (m.active && m.paused != p) {
+    if (usingRomDriver()) {
+        original::pause(p);
+        m.paused = p;
+    } else if (m.active && m.paused != p) {
         m.paused = p;
         if (p) {
             // ⭐ЖЁСТКИЙ key-off ВСЕХ голосов (как musicStopLocked): gemsFreeVoice выходит рано при owner<0,
             // поэтому голос с потерянным/украденным owner дронил бы на паузе. Страховка: key-off всех FM-голосов,
             // не занятых активным SFX, + принудительный сброс PSG-тонов (release оставлял «хвост» звучать).
-            for (int v = 0; v < 6; ++v) { gemsFreeVoice(m, v, false);
+            for (int v = 0; v < voiceCount(); ++v) { gemsFreeVoice(m, v, false);
                 if (!fmv()[v].active) gemsHardKillVoice(v);       // ⭐HARD-KILL (RR=0-патчи не глохнут key-off'ом)
                 m.voice[v].patch = -1; m.voice[v].vol = -1; }     //   форс перезагрузки патча на resume
             for (int i = 0; i < m.nch; ++i) gemsNoteOffCh(m, m.ch[i]);
@@ -509,56 +838,159 @@ void musicSetPaused(bool p) {
     }
     SDL_UnlockAudioDevice(dev());
 }
-bool musicPlay(int song, int tempo) {
-    GemsMusic& m = music();
-    if (!dev() || m.seq.empty()) return false;
-    int n = musicSongCount();
-    if (song < 0 || song >= n) return false;
-    lockDev();
-    musicStopLocked();
+static bool startLocked(int song, int tempo) {
+    auto& m = music();
+    if (song < 0 || song >= musicSongCount() || size_t(song*2+1) >= m.seq.size()) return false;
     int st = m.seq[song * 2] | (m.seq[song * 2 + 1] << 8);
-    if (st + 1 >= (int)m.seq.size()) { SDL_UnlockAudioDevice(dev()); return false; }
+    int stride = m.ptr3 ? 3 : 2;
+    if (size_t(st) >= m.seq.size()) return false;
     int nch = m.seq[st];
-    if (nch < 1 || nch > GEMS_MAX_CH) { SDL_UnlockAudioDevice(dev()); return false; }
-    m.nch = nch;
-    int stride = m.ptr3 ? 3 : 2;                    // ⭐ZT: 2-байтовые ptr; ZTU (GEMS-флаг «3»): 3-байтовые
-    for (int c = 0; c < nch; ++c) {
-        m.ch[c] = GemsChan{};
-        size_t a = (size_t)st + 1 + (size_t)c * stride;
-        m.ch[c].pos = m.seq[a] | (m.seq[a + 1] << 8) | (m.ptr3 ? ((int)m.seq[a + 2] << 16) : 0);
-        m.ch[c].done = false;
+    if (!nch || nch > GEMS_MAX_CH || st + 1 + nch * stride > int(m.seq.size())) return false;
+    if (tempo <= 0) {
+        tempo = 120;
+        for (const auto& event : sfxTable())
+            if (event.type == 0 && event.p1 == song) { tempo = event.p2; break; }
     }
-    for (int v = 0; v < 6; ++v) m.voice[v] = GemsVoice{};
-    // ⭐ТЕМП ИЗ SFX-ТАБЛИЦЫ (ROM: 68k шлёт cmd5→0e1d с p2 записи ПЕРЕД стартом каждого трека:
-    // (08be)=p2·436>>8 — та же формула, что seq-cmd 0x68; game over=82, лифт=120, эпизоды=128/134/128,
-    // брифинг/титул=124, победа=128). «Наследование» было неверно — темп трека задаёт таблица.
-    if (tempo > 0) m.tempo = tempo;
-    else if (m.tempo < 40) m.tempo = 120;
-    m.acc = 0; m.tick = 0; m.song = song; m.active = true;
-    SDL_UnlockAudioDevice(dev());
+    musicStopLocked();
+    if (usingRomDriver()) {
+        original::sequence(song, tempo);
+    } else {
+        for (int c = 0; c < nch; ++c) {
+            m.ch[c] = GemsChan{};
+            size_t a = st + 1 + c * stride;
+            m.ch[c].pos = m.seq[a] | (m.seq[a + 1] << 8) | (m.ptr3 ? (int(m.seq[a + 2]) << 16) : 0);
+            m.ch[c].done = false;
+        }
+    }
+    m.nch = nch;
+    m.tempo = tempo;
+    m.acc = 0; m.fraction = 0; m.tick = 0; m.song = song; m.active = true;
     return true;
 }
 
-// ── ОТЛАДКА: headless-рендер трека в WAV (без аудио-устройства) — проверка секвенсера/PSG ──
+bool musicPlay(int song, int tempo) {
+    if (!dev()) return false;
+    lockDev();
+    bool started = startLocked(song, tempo);
+    std::unique_ptr<pcm::Track> old;
+    if (started) {
+        old = std::move(track);
+        requestedEvent = -1; // raw GEMS playback from console / sound test
+    }
+    SDL_UnlockAudioDevice(dev());
+    return started;
+}
+
+// Opening and priming a decoder can involve disk I/O. Both happen outside
+// the SDL callback and device lock, as does releasing the previous stream.
+static bool playMusicEvent(int id, bool allowPcm, bool keepFallback = false, int fm = -1) {
+    if (!dev() || id < 0 || id >= int(sfxTable().size()) || fm >= int(sfxTable().size())) return false;
+    requestedEvent = id;
+    fallbackEvent = fm < 0 ? id : fm;
+    if (!musicEnabled()) return false;
+    auto next = allowPcm ? pcm::Track::open(id, devRate()) : nullptr;
+    // A settings change without a matching file leaves the FM position intact.
+    if (keepFallback && !next && !track && music().active) return true;
+    const auto& d = sfxTable()[fallbackEvent];
+    lockDev();
+    if (next) musicStopLocked();
+    track.swap(next);
+    bool started = track || startLocked(d.p1, d.p2);
+    if (!track && started && transportPaused) {
+        music().paused = true;
+        if (usingRomDriver()) original::pause(true);
+    }
+    SDL_UnlockAudioDevice(dev());
+    return started;
+}
+
+// Underground's last-member branch enters briefing handler 0 ($9B490, music $01).
+// Preserve the port's separate gameover file when PCM replacement is enabled.
+bool playUndergroundDefeatMusic() {
+    return playMusicEvent(0x87, pcmMusic(), false, 1);
+}
+
+void pumpMusic() {
+    if (track && !transportPaused && !track->pump())
+        playMusicEvent(requestedEvent, false, false, fallbackEvent);
+}
+
+void setMusicOptions(bool enabled, bool pcmEnabled) {
+    musicOn() = musicEnabled() = enabled;
+    pcmMusic() = pcmEnabled;
+    const int event = requestedEvent;
+    if (!enabled) {
+        musicStop();
+        requestedEvent = event;
+    } else if (event >= 0) {
+        playMusicEvent(event, pcmEnabled, true, fallbackEvent);
+    }
+}
+
+static void resetHardware() {
+    energy = {};
+    for (int i = 0; i < 2; ++i) {
+        OPN2_Reset(&chip(i));
+        buses[i] = {};
+        dacv()[i] = {};
+    }
+    for (int v = 0; v < FM_VOICES; ++v) {
+        slots[v] = {};
+        fmv()[v] = {};
+        music().voice[v] = {};
+    }
+    for (int i = 0; i < 3; ++i) psgTones()[i] = {};
+    noiseV() = {};
+    mixer = {};
+    alt = 0;
+    music().nch = 0;
+    music().song = -1;
+    music().active = music().paused = false;
+    clearSpeechLocked();
+    dacGateVbl() = 0;
+    if (usingRomDriver()) original::reset();
+}
+
+void setDual(bool enabled) {
+    dualYm2612() = enabled;
+    if (dual == enabled) return;
+    if (dev()) lockDev();
+    const auto& m = music();
+    int song = m.active ? m.song : -1;
+    int tempo = m.tempo;
+    bool paused = m.paused;
+    dual = enabled;
+    resetHardware();
+    if (song >= 0 && startLocked(song, tempo) && paused) {
+        music().paused = true;
+        if (usingRomDriver()) original::pause(true);
+    }
+    if (dev()) SDL_UnlockAudioDevice(dev());
+}
+
+ChannelMonitor channelMonitor() {
+    ChannelMonitor out{};
+    if (dev()) lockDev();
+    for (int v = 0; v < voiceCount(); ++v) {
+        auto& d = dacv()[v / 6];
+        if (usingRomDriver()) out[v] = original::channel(v);
+        else if (v % 6 == 5 && d.active) out[v] = d.speech ? 4 : 3;
+        else if (fmv()[v].active) out[v] = 2;
+        else if (music().voice[v].owner >= 0) out[v] = 1;
+    }
+    if (dev()) SDL_UnlockAudioDevice(dev());
+    return out;
+}
+
 bool renderMusicWav(int song, double seconds, const char* path) {
     GemsMusic& m = music();
-    if (m.seq.empty()) return false;
-    int n = musicSongCount(); if (song < 0 || song >= n) return false;
-    musicStopLocked();
-    int st = m.seq[song * 2] | (m.seq[song * 2 + 1] << 8);
-    if (st + 1 >= (int)m.seq.size()) return false;
-    int nch = m.seq[st]; if (nch < 1 || nch > GEMS_MAX_CH) return false;
-    m.nch = nch;
-    for (int c = 0; c < nch; ++c) { m.ch[c] = GemsChan{}; m.ch[c].pos = m.seq[st + 1 + c * 2] | (m.seq[st + 2 + c * 2] << 8); m.ch[c].done = false; }
-    for (int v = 0; v < 6; ++v) m.voice[v] = GemsVoice{};
-    if (m.tempo < 40) m.tempo = 120;
-    m.acc = 0; m.tick = 0; m.song = song; m.active = true;
+    if (dev() || !startLocked(song, -1)) return false;
     long frames = (long)(seconds * NATIVE_RATE);
     std::vector<int16_t> pcm; pcm.reserve(frames);
     long psgOn = 0;
     for (long i = 0; i < frames; ++i) {
         int L, R; genNative(L, R);
-        int v = L * 8; if (v > 32767) v = 32767; if (v < -32768) v = -32768;
+        int v = L * (dual ? 6 : 8); if (v > 32767) v = 32767; if (v < -32768) v = -32768;
         pcm.push_back((int16_t)v);
         if (i % 4410 == 0) for (int t = 0; t < 3; ++t) if (psgTones()[t].active) ++psgOn;
     }
@@ -580,36 +1012,44 @@ bool playSfx(int id) {
     if (id < 0 || id >= (int)sfxTable().size()) return false;
     const SfxDesc& d = sfxTable()[id];
     if (d.type == 0) {                                     // МУЗЫКА: секвенция p1, ТЕМП p2 (cmd5/0e1d)
-        if (!musicEnabled()) return false;
-        return musicPlay(d.p1, d.p2);
+        return playMusicEvent(id, pcmMusic());
+    }
+    if (d.type == 1 && usingRomDriver()) {
+        if (!dev() || !soundOn()) return false;
+        lockDev();
+        original::instrument(d.p1, d.p2);
+        SDL_UnlockAudioDevice(dev());
+        return true;
     }
     if (d.type == 1) {                                     // FM-СИНТ: загрузить патч p1, играть нотой p2
         if (d.p1 < (int)patches().size() && patches()[d.p1].ok) { playFm(d.p1, d.p2 + sfxTranspose(), sfxHold(), sfxTail()); return true; }  // нота = p2 (для 0x68 гуншот p2=0)
         if (d.p1 < (int)patchTypes().size() && patchTypes()[d.p1] == 3) { playNoise(d.p1); return true; }  // NOISE (PSG SN76489)
-        if (d.p2 >= 0x30) { int s = d.p2 - 0x30; if (s < (int)samples().size()) { play(s); return true; } }  // DAC-патч: нота−0x30=сэмпл
-        if (d.p1 < (int)samples().size()) { play(d.p1); return true; }
+        if (d.p1 < patchTypes().size() && patchTypes()[d.p1] == 1) {
+            play((d.p2 + 48) % 96);
+            return true;
+        }
         return false;
     }
     // ⭐DAC-ГЕЙТЫ 68k-диспетчера (ZT c6284/c62c0, ZTU 96c24/96c60 — VERIFIED 2026-07-24): type2
     // блокируется РЕПЛИКОЙ (-$58EA) И таймером (-$58E8); type3 (голос-слова) — только таймером.
     // Заблокированный звук ОТБРАСЫВАЕТСЯ (не в очередь, не кража). Пробившийся — крадёт (Z80 12f9).
-    if (d.type == 2 && (voiceBusy() || dacGateVbl() > 0)) return false;
-    if (d.type == 3 && dacGateVbl() > 0) return false;
-    { int s = dacSampleIdx(d); if (s >= 0 && s < (int)samples().size()) { play(s); return true; } }   // type2/3 DAC (type2→−48 ремап)
-    return false;
+    if (!dual && d.type == 2 && (voiceBusy() || dacGateVbl() > 0)) return false;
+    if (!dual && d.type == 3 && dacGateVbl() > 0) return false;
+    if (d.type != 2 && d.type != 3) return false;
+    return playDacEvent(id, d);
 }
 // ⭐Классы ROM-сайтов DAC (скан `move #N,-$58E8(a6)` по обоим ROM, 2026-07-24):
 // вежливый (враги, d740-сайты 13xxx/16xxx): play гейтится, arm N БЕЗУСЛОВНО (даже если отброшен/чужой этаж);
 // форс (оружие игрока, 12xxx: `clr -58EA; clr -58E8; play; arm N`): обрывает реплику U-RON и гейт.
 bool playSfxPolite(int id, int armVbl) {
     bool r = playSfx(id);
-    if (armVbl > 0) dacGateVbl() = armVbl;
+    if (!dual && armVbl > 0) dacGateVbl() = armVbl;
     return r;
 }
 bool playSfxForce(int id, int armVbl) {
-    voiceBusy() = false; dacGateVbl() = 0;           // clr -58EA/-58E8: менеджер сообщений увидит обрыв
+    if (!dual) { stopVoice(); dacGateVbl() = 0; } // clr -58EA/-58E8: менеджер сообщений увидит обрыв
     bool r = playSfx(id);
-    if (armVbl > 0) dacGateVbl() = armVbl;
+    if (!dual && armVbl > 0) dacGateVbl() = armVbl;
     return r;
 }
 
@@ -621,45 +1061,59 @@ void playElevatorHum() {
         playFm(d.p1, d.p2 + sfxTranspose(), 3.0, 0.8);        // hold 3с — долгое гудение одной нотой
 }
 
-// SOUND TEST: играть звук по id с ЯВНОЙ нотой (только type1 FM); type2/3 → DAC-сэмпл p1; type0 — скип.
+// SOUND TEST: играть звук по id с ЯВНОЙ нотой (только type1 FM); type2/3 → DAC-сэмпл p1; type0 — запуск трека.
 void playSfxNote(int id, int note) {
     if (id < 0 || id >= (int)sfxTable().size() || !dev()) return;
     const SfxDesc& d = sfxTable()[id];
-    if (d.type == 0) return;                               // музыка — в тесте не запускаем
+    if (d.type == 0) { musicPlay(d.p1, d.p2); return; }
     if (d.type == 1) {                                     // FM-синт: патч p1, ЯВНАЯ нота
         if (d.p1 < (int)patches().size() && patches()[d.p1].ok) { playFm(d.p1, note, sfxHold(), sfxTail()); return; }
         if (d.p1 < (int)patchTypes().size() && patchTypes()[d.p1] == 3) { playNoise(d.p1); return; }  // NOISE (PSG)
-        if (d.p1 < (int)samples().size()) play(d.p1);      // DAC-патч — сэмпл
+        play((d.p2 + 48) % 96);
         return;
     }
-    { int s = dacSampleIdx(d); if (s >= 0 && s < (int)samples().size()) play(s); }   // type2/3 → DAC-сэмпл
+    playDacEvent(id, d);
 }
 // SOUND TEST: заглушить все SFX-голоса (FM key-off + DAC-стоп). Музыку не трогаем.
 void stopAllSfx() {
     if (!dev()) return;
     lockDev();
-    for (int i = 0; i < FM_SFX_CH; ++i) { FmVoice& v = fmv()[i]; if (v.active) {
-        int part, cofs, keych; chAddr(v.ch, part, cofs, keych); (void)part; (void)cofs;
-        wr(0, 0x28, keych); v.active = false; v.keyOff = 0; } }
-    for (int i = 0; i < 6; ++i) dacv()[i].active = false;
+    energy = {};
+    if (usingRomDriver()) original::stopEffects();
+    else {
+        for (int i = 0; i < voiceCount(); ++i)
+            if (fmv()[i].active) evict(i);
+        for (int i = 0; i < chipCount(); ++i) dacv()[i].active = false;
+    }
     noiseV().active = false;
-    voiceBusy() = false; dacGateVbl() = 0;               // ⭐DAC-гейты не переживают переход (заставки/смена уровня)
+    clearSpeechLocked(); dacGateVbl() = 0;               // ⭐DAC-гейты не переживают переход (заставки/смена уровня)
     SDL_UnlockAudioDevice(dev());
 }
 
 // ── ЗАГРУЗКА: таблица DAC-сэмплов + банк FM-патчей + секвенции + SFX-таблица + чип/аудио ──
-void load(const Rom& rom, size_t sampBase, size_t patchBase, size_t seqBase, size_t sfxBase) {
-    // Билд без вскрытых GEMS-банков (June: все базы 0) → звук выключен (иначе мусор с ROM-офсета 0).
+void load(const Rom& rom, size_t sampBase, size_t patchBase, size_t seqBase, size_t sfxBase, int sfxEntries) {
+    // Билд без вскрытых GEMS-банков → звук выключен (иначе мусор с ROM-офсета 0).
+    if (dev()) {
+        SDL_CloseAudioDevice(dev());
+        dev() = 0;
+    }
+    track.reset();
+    requestedEvent = -1;
+    transportPaused = false;
+    hasDriver = false;
+    inited() = false;
     if (!sampBase && !patchBase && !seqBase && !sfxBase) {
         samples().clear(); patches().clear(); patchTypes().clear(); psgInsts().clear();
         music().seq.clear(); sfxTable().clear();
+        resetHardware();
         return;
     }
     // 1) DAC-сэмплы (записи 12 байт). Пустые слоты-заглушки (start=0,dlen=0) ЗАНИМАЮТ индекс (тишина),
     //    но НЕ обрывают таблицу. ZT: пустые на 73 и 75; всего 93 слота (91 сэмпл).
+    //    June не передаёт PCM-банк GEMS: пропускаем только этот слой, оставляя FM и музыку активными.
     samples().clear();
     size_t prevEnd = 0;
-    for (int i = 0; i < 128; ++i) {
+    for (int i = 0; sampBase && i < 128; ++i) {
         size_t o = sampBase + (size_t)i * 12; if (o + 12 > rom.size()) break;
         uint32_t start = ((uint32_t)rom.u8(o + 3) << 16) | rom.u8(o + 1) | ((uint32_t)rom.u8(o + 2) << 8);
         int dlen = rom.u8(o + 6) | (rom.u8(o + 7) << 8);
@@ -674,7 +1128,8 @@ void load(const Rom& rom, size_t sampBase, size_t patchBase, size_t seqBase, siz
     }
     // 2) FM-патчи (банк GEMS: [word: 2*count][word: off]… → запись: type+данные)
     patches().clear(); patchTypes().clear(); psgInsts().clear();
-    uint32_t first = rom.u8(patchBase) | (rom.u8(patchBase + 1) << 8);
+    uint32_t first = (patchBase && patchBase + 2 <= rom.size())
+                   ? rom.u8(patchBase) | (rom.u8(patchBase + 1) << 8) : 0;
     int np = (int)(first / 2);
     if (np > 0 && np < 512) for (int i = 0; i < np; ++i) {
         uint32_t off = rom.u8(patchBase + i * 2) | (rom.u8(patchBase + i * 2 + 1) << 8);
@@ -688,7 +1143,7 @@ void load(const Rom& rom, size_t sampBase, size_t patchBase, size_t seqBase, siz
     // 2c) банк СЕКВЕНЦИЙ (музыка): окно 64К от seqBase
     { // seqBase per-build (ZT 0x5B0CC — find_gems_banks; ZTU 0x2A288 — GEMS-init @0x96492)
       music().seq.clear();
-      if (seqBase < rom.size()) {
+      if (seqBase && seqBase < rom.size()) {
           size_t n = rom.size() - seqBase; if (n > 0x10000) n = 0x10000;
           music().seq.resize(n);
           for (size_t j = 0; j < n; ++j) music().seq[j] = rom.u8(seqBase + j);
@@ -722,21 +1177,27 @@ void load(const Rom& rom, size_t sampBase, size_t patchBase, size_t seqBase, siz
     // 2b) SFX-дескрипторы (таблица per-build, 3 байта/запись) — авторитетная карта id→(type,patch,note)
     sfxTable().clear();
     // ⭐0xA5 записей: ZTU вставил 3 SFX на 0x9A..0x9C, сдвинув DAC-реплики до 0xA4 («REMAINING»=0xA2,
-    // «SECURED»=0xA3, «ZERO»=0xA4 — ROM-дифф 2026-07-24); прежний лимит 0xA2 их обрезал (playSfx → false).
-    // У ZT записи 0xA2..0xA4 = мусор за концом таблицы — безопасно: ZT-код id>0xA1 не зовёт, типы проверяются.
-    for (int i = 0; i < 0xA5; ++i) { size_t o = sfxBase + (size_t)i * 3; if (o + 3 > rom.size()) break;   // (было 0xA2: 0xa0 «secured»/0xa1 обрезались)
+    // «SECURED»=0xA3, «ZERO»=0xA4 — ROM-дифф 2026-07-24); June, напротив, имеет только 0xA2,
+    // затем начинается код инициализации по 0x6466A.
+    for (int i = 0; sfxBase && i < sfxEntries; ++i) { size_t o = sfxBase + (size_t)i * 3; if (o + 3 > rom.size()) break;
         SfxDesc d; d.type = rom.u8(o); d.p1 = rom.u8(o + 1); d.p2 = rom.u8(o + 2); sfxTable().push_back(d); }
-    // 3) чип YM2612 + DAC включён
+    const bool dubbed = sampBase == seregaz::samples && sfxBase == seregaz::sfx;
+    const size_t shift = sampBase == 0x5e51c - ztGermanDataShift ? ztGermanDataShift : 0;
+    hasDriver = patchBase == 0x5a804 - shift && seqBase == 0x5b0cc - shift &&
+                (dubbed || (sampBase == 0x5e51c - shift && sfxBase == 0xc5eb4 - shift)) &&
+                original::load(rom, int(sampBase));
+    if (hasDriver && !dubbed && sfxTable().size() > 0xa2) sfxTable().resize(0xa2);
     OPN2_SetChipType(ym3438_mode_ym2612);
-    OPN2_Reset(&chip());
+    dual = dualYm2612();
+    resetHardware();
     inited() = true;
     // 4) SDL аудио (стерео S16 @44100); чип тактируется в колбэке
     SDL_AudioSpec want{}, have{};
     want.freq = 44100; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 512; want.callback = mix;
+    if (!SDL_GetCurrentAudioDriver()) return;
     dev() = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (dev()) { devRate() = have.freq;
-        wr(0, 0x2A, 0x80);                                   // DAC центр ($2B ДИНАМИЧЕСКИ в genNative:
-        SDL_PauseAudioDevice(dev(), 0);                      //  вкл. на init глушил FM ch6 до первого PCM)
+        SDL_PauseAudioDevice(dev(), 0);
     }
 }
 

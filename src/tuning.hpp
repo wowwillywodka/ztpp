@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include <atomic>
 // ── НАСТРАИВАЕМЫЕ РАСХОЖДЕНИЯ ПОРТ↔ROM (ZT_PHYSICS §11), КРОМЕ КРОВИ ──
 // Лёгкий общий заголовок: тумблеры geymplay-точности доступны и движку (actors/weapons → raycaster),
 // и презентации (меню в ui.hpp). По умолчанию ВСЁ в reference-режиме (как оригинал).
@@ -19,18 +20,22 @@ inline bool& inventoryUnlimited() { static bool v = false; return v; }   // ⭐�
 // быстрее → дефолт 2.0. Больше = медленнее. Настраивается в меню (1.0..4.0).
 inline double& wallAnimSlow() { static double v = 1.25; return v; }
 
+bool& hudCurrentFloor();
+
 // МЫШЬ: поворот мышью (без инерции) + чувствительность. 0 = выкл (только клавиши). Угол = xrel·sens·0.004 рад/px.
 inline double& mouseSensitivity() { static double v = 0.7; return v; }
 
-// ЗВУК: вкл/выкл звуковых эффектов + громкость (0..1). Музыка пока не реализована.
-inline bool&   soundOn()     { static bool b = false; return b; }   // ДЕФОЛТ: звук ВЫКЛ
-inline double& soundVolume() { static double v = 0.7; return v; }
-// ОЗВУЧКА HUD-СООБЩЕНИЙ (ROM Options «Voice:»): темп реплик = множитель ROM-пауз между словами-сэмплами
-// (1/60 с, VBLANK-клок @0xAA2). 1.0 = ROM-темп; 0 = озвучка ВЫКЛ (паттерн «Mouse sens 0=off»). Меню стр.4 + ini.
-// Дефолт 1.2 (юзер 2026-07-24: чуть разреженнее ROM звучит лучше).
-inline double& voicePace() { static double v = 1.2; return v; }
+// Выбор оборудования в настройках. Аудиопоток применяет его через snd::setDual.
+inline bool& dualYm2612() { static bool enabled = false; return enabled; }
+inline std::atomic<bool>& soundOn() { static std::atomic<bool> b{false}; return b; }   // ДЕФОЛТ: звук ВЫКЛ
+inline std::atomic<double>& soundVolume() { static std::atomic<double> v{0.7}; return v; }
+// HUD speech follows the ROM's Voice on/off option.
+inline bool& voiceOn() { static bool enabled = true; return enabled; }
 // МУЗЫКА (заставки/лифт/победа): вкл/выкл. Синхронится с snd::musicEnabled в main; OFF = немедленный стоп.
 inline bool& musicOn() { static bool b = true; return b; }
+inline bool& pcmMusic() { static bool enabled = false; return enabled; }
+inline constexpr double defaultPcmMusicVolume = 0.33;
+inline std::atomic<double>& pcmMusicVolume() { static std::atomic<double> v{defaultPcmMusicVolume}; return v; }
 // ⭐НОЧНИК/ФОНАРЬ активны = ЛЕЖАТ в инвентаре (ROM 13182/10cc6: скан слотов по id, наличие = активность;
 // ночник приоритетнее). Ставит main каждый тик. Эффекты: ночник = зелёная палитра 0x2072 на всю сцену
 // (ROM 29ee); фонарь = конус 16 колонн ярких рамп вокруг прицела (13182: $FF6196+прицел·4, ширина 0x20).
@@ -43,7 +48,7 @@ inline bool& flActive() { static bool b = false; return b; }
 // Ползунок «Enemy timers (fps comp)» в меню настроек (стр.4 Accuracy) + ini `enemy_timer_scale`. Через ticks() (actors.hpp).
 inline double& enemyTimerScale() { static double v = 1.0; return v; }
 
-// КРОВЬ: брызги при попадании во врага (ZT 0x157ca). true = показывать. Консоль: `blood on/off`.
+// КРОВЬ: брызги при попадании во врага (ZT 0x157ca / June 0x1816a). true = показывать. Консоль: `blood on/off`.
 inline bool&   faBlood()     { static bool b = true; return b; }
 
 // texU СТЕН: true = АФФИННЫЙ (шаг Δu·256/ncols, DDA, без деления на глубину) — как ROM ccb6 (cd8c divs.w
@@ -125,9 +130,10 @@ inline double& faSpriteClampF() { static double f = 0.0; return f; }
 // дистанцией, НЕ плавно). Порт считал размер от float S (высота стены) → «слишком хорошо/плавно скейлятся» (фидбэк).
 // true = квантовать дистанцию к ступеням scale (размер прыгает дискретно как MD); false = плавный float S. `--spritediscscale`.
 inline bool& faSpriteDiscScale() { static bool b = true; return b; }
-// КАЛИБРОВКА РАЗМЕРА СПРАЙТА (множитель к ZT-доле вида). ZT: враг занимает H_zt/80 высоты 3D-вида (H_zt=drawH·scale>>4;
-// человек f=1 → 24/80=0.3). Порт рисовал 0.75 (в 2.5× крупнее). 1.0 = ZT-точно; >1 крупнее. `--spritesizek`.
-inline double& faSpriteSizeK() { static double k = 2.1; return k; }  // 2.1: ROM-формула 1bcaa (drawW/drawH per-sprite) с нормировкой на 2-тайл.эталон → совместим со старым ini. хоткеи T/B, `--spritesizek`
+bool& megaScaling();
+// Existing profiles store 2.1. In Rev A this selects native 256x80 sprite dimensions.
+inline constexpr double ZT_SPRITE_SIZE = 2.1;
+inline double& faSpriteSizeK() { static double k = ZT_SPRITE_SIZE; return k; }
 // ШЕЙД ДЕКОРА/ПОЛ-ОБЪЕКТОВ спрайтовым CLUT (0x10d1be) как ZT (eda0), а не стеновым CLUT (0x3392, ramps). Унификация:
 // все спрайты (враги/объекты/декор) шейдятся одним спрайтовым CLUT по band освещения этажа. `--decorclut`.
 inline bool& faDecorSpriteClut() { static bool b = true; return b; }
@@ -171,6 +177,9 @@ inline int&  faWallHMul() { static int m = 1; return m; }
 // 30-32→b2, 26-28→b3, 22-24→b4, 16-20→b5, 10-14→b6, 2-8→b7. Таблица 0x3BFC (env0 Bright/фонарь) —
 // все блоки без LUT. −1 = не затенять колонну.
 inline bool& faJuneBands() { static bool b = false; return b; }
+inline bool& undergroundMovement() { static bool enabled = false; return enabled; }
+inline bool& germanEnemies() { static bool enabled = false; return enabled; }
+inline bool& ztReleaseEffects() { static bool enabled = false; return enabled; }
 // ⭐BZT June: June-думалки врагов (роли пака RedRobo/кружение/материализация 0xCD) вместо ZT-аналогий.
 // Ставится в main по билду (вместе с faJuneBands).
 inline bool& juneEnemies() { static bool b = false; return b; }
@@ -302,11 +311,11 @@ inline double gameDist(double dx, double dy) {
 // ⭐FPS-ИНВАРИАНТНОСТЬ СИМУЛЯЦИИ (2026-07-17): per-frame механики (двери/лифт/скорости/тик-таймеры/очереди)
 // выражены в «ROM-тиках». ⭐ФИКС-TIMESTEP (2026-07-18): симуляция крутится с ЧАСТОТОЙ simBaseFps() Гц
 // НЕЗАВИСИМО от frameLimit (кадр рендера). Аккумулятор в main запускает нужное ЧИСЛО тиков по РЕАЛЬНОМУ
-// времени → скорость игры не зависит от fps. simBaseFps = «скорость игры» (деф. 15 = темп оригинала),
-// frameLimit = только плавность вывода. fpsInvariant OFF = легаси (1 тик/кадр, fps-зависимо).
+// времени → скорость игры не зависит от fps. simBaseFps задаёт частоту симуляции,
+// frameLimit задаёт частоту вывода. Интерполяция камеры действует только при рендере.
 // simDt() ВСЕГДА 1.0 (каждый тик = полный ROM-тик; частоту держит аккумулятор, а не масштаб дельт).
-inline bool&   fpsInvariant() { static bool b = true; return b; }
-inline double& simBaseFps()   { static double v = 15.0; return v; }   // Гц симуляции (скорость игры)
+inline bool&   interpolateCamera() { static bool b = true; return b; }
+inline double& simBaseFps()   { static double v = 12.0; return v; }   // Гц симуляции (скорость игры)
 inline double  simDt()        { return 1.0; }                         // фикс-тик = полный ROM-тик
 // ⭐ЭКСПЕРИМЕНТ (2026-07-18): ВНУТРЕННЕЕ РАЗРЕШЕНИЕ 3D-вида (суперсэмплинг). 1 = как оригинал (бит-точно,
 // дефолт, НЕ трогает пайплайн). 2/3/4 = рендер вида в M× больше колонн/строк, downsample → сглаживание

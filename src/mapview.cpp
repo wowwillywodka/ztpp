@@ -1,6 +1,190 @@
 // ztpp — src/mapview.cpp: top-down виды карт (celltype/textured/atlas/пауза-карта/радар/миникарта).
 // Вынесено из main.cpp. Публичные функции — в mapview.hpp; приватные блиттеры — static тут.
 #include "mapview.hpp"
+#include "weapons.hpp"
+#include <chrono>
+#include <cmath>
+
+namespace {
+
+// The original has one packed 0x2000-byte buffer covering an episode.  A byte per cell is
+// sufficient here: the representation is private, while its nibble values and lifetime exactly
+// match $54C4.  Keeping floors separate also accommodates June's variable-size maps.
+struct BztPauseSeen {
+    const Level* level = nullptr;
+    std::vector<std::vector<uint8_t>> cells;
+};
+
+BztPauseSeen& bztPauseSeen() { static BztPauseSeen s; return s; }
+
+void ensureBztPauseSeen(const Level& lvl) {
+    BztPauseSeen& s = bztPauseSeen();
+    if (s.level == &lvl && (int)s.cells.size() == lvl.floors) return;
+    s.level = &lvl;
+    s.cells.clear();
+    s.cells.resize(lvl.floors);
+    for (int f = 0; f < lvl.floors; ++f)
+        s.cells[f].assign((size_t)lvl.fw[f] * lvl.fh[f], 0);
+}
+
+void markBztPauseSeen(const Level& lvl, int floor, int x, int y, uint8_t value) {
+    ensureBztPauseSeen(lvl);
+    BztPauseSeen& s = bztPauseSeen();
+    if (floor < 0 || floor >= lvl.floors || x < 0 || y < 0 || x >= lvl.fw[floor] || y >= lvl.fh[floor]) return;
+    s.cells[floor][(size_t)y * lvl.fw[floor] + x] |= value & 15;  // C296 uses OR, not assignment.
+}
+
+// C296 stores only the classes emitted by the wall renderer.  C2DA is the special
+// path for the lift/secret-wall family and writes the ordinary-wall class (1), while
+// C316 deliberately clears the post-destruction 0x7A state.  This is also the exact
+// data that a full-reveal cheat has to place into $54C4; copying raw cell IDs would
+// make items/enemies appear as walls and differs from the original map format.
+uint8_t bztMapSourceNibble(const Level& lvl, int floor, int x, int y) {
+    if (floor < 0 || floor >= lvl.floors || x < 0 || y < 0 || x >= lvl.fw[floor] || y >= lvl.fh[floor]) return 0;
+    const uint8_t ct = lvl.cellType(floor, x, y);
+    if (ct == 0x7A) return 0;  // C316: an already removed secret wall clears its nibble.
+    if (ct == 0x30 || (ct >= 0x79 && ct <= 0x80)) return 1;  // C2DA.
+    return (ct < 0x16 && cellRenderWall(ct)) ? (ct & 15) : 0;  // C296.
+}
+
+} // namespace
+
+void resetBztPauseMapSeen() {
+    BztPauseSeen& s = bztPauseSeen();
+    s.level = nullptr;
+    s.cells.clear();
+}
+
+uint8_t bztPauseMapSeenNibble(const Level& lvl, int floor, int x, int y) {
+    ensureBztPauseSeen(lvl);
+    const BztPauseSeen& s = bztPauseSeen();
+    if (floor < 0 || floor >= lvl.floors || x < 0 || y < 0 || x >= lvl.fw[floor] || y >= lvl.fh[floor]) return 0;
+    return s.cells[floor][(size_t)y * lvl.fw[floor] + x] & 15;
+}
+
+uint8_t bztPauseMapDisplayNibble(const Level& lvl, int floor, int x, int y) {
+    return bztRevealAllMaps() ? bztMapSourceNibble(lvl, floor, x, y)
+                              : bztPauseMapSeenNibble(lvl, floor, x, y);
+}
+
+void revealBztPauseMaps(const Level& lvl) {
+    ensureBztPauseSeen(lvl);
+    BztPauseSeen& s = bztPauseSeen();
+    for (int floor = 0; floor < lvl.floors; ++floor)
+        for (int y = 0; y < lvl.fh[floor]; ++y)
+            for (int x = 0; x < lvl.fw[floor]; ++x)
+                s.cells[floor][(size_t)y * lvl.fw[floor] + x] = bztMapSourceNibble(lvl, floor, x, y);
+}
+
+void clearBztPauseMapSeenCell(const Level& lvl, int floor, int x, int y) {
+    BztPauseSeen& s = bztPauseSeen();
+    // Do not instantiate an automap for ZT/ZTU destruction; its state exists only after June's
+    // renderer has used this particular level.
+    if (s.level != &lvl || floor < 0 || floor >= lvl.floors || x < 0 || y < 0 ||
+        x >= lvl.fw[floor] || y >= lvl.fh[floor]) return;
+    s.cells[floor][(size_t)y * lvl.fw[floor] + x] = 0;
+}
+
+std::string bztPauseMapSeenHex(const Level& lvl, int floor) {
+    ensureBztPauseSeen(lvl);
+    if (floor < 0 || floor >= lvl.floors) return {};
+    static constexpr char HEX[] = "0123456789abcdef";
+    const std::vector<uint8_t>& cells = bztPauseSeen().cells[floor];
+    std::string out; out.reserve(cells.size());
+    for (uint8_t v : cells) out.push_back(HEX[v & 15]);
+    return out;
+}
+
+void loadBztPauseMapSeenHex(const Level& lvl, int floor, const std::string& hex) {
+    ensureBztPauseSeen(lvl);
+    if (floor < 0 || floor >= lvl.floors) return;
+    std::vector<uint8_t>& cells = bztPauseSeen().cells[floor];
+    if (hex.size() < cells.size()) return;  // old/incomplete save: retain the freshly cleared ROM state.
+    auto nibble = [](char c) -> uint8_t {
+        return c >= '0' && c <= '9' ? (uint8_t)(c - '0')
+             : c >= 'a' && c <= 'f' ? (uint8_t)(c - 'a' + 10)
+             : c >= 'A' && c <= 'F' ? (uint8_t)(c - 'A' + 10) : 0;
+    };
+    for (size_t i = 0; i < cells.size(); ++i) cells[i] = nibble(hex[i]);
+}
+
+void bztPauseMapMarkVisible(const Level& lvl, const Camera& cam, double hStretch, int drawDistance) {
+    const int floor = cam.floor;
+    if (floor < 0 || floor >= lvl.floors || lvl.fw[floor] == 0 || lvl.fh[floor] == 0) return;
+    ensureBztPauseSeen(lvl);
+
+    // C296 is called by the wall-face renderer, not by the level loader.  Trace the same first
+    // visible face per screen column, including doors and diagonal walls, then preserve only
+    // the source's celltype < 0x16 / low-nibble rule.
+    constexpr int COLUMNS = 128;
+    const int maxDistance = drawDistance > 0 ? drawDistance : 256;
+    const int maxSteps = maxDistance * 3 + 8;
+    const double hs = hStretch > 0.001 ? hStretch : 1.0;
+    const int cx = (int)cam.px, cy = (int)cam.py;
+    for (int column = 0; column < COLUMNS; ++column) {
+        const double cameraX = (2.0 * (column + 0.5) / COLUMNS - 1.0) / hs;
+        const double rayX = cam.dirX + cam.planeX * cameraX;
+        const double rayY = cam.dirY + cam.planeY * cameraX;
+        int mapX = cx, mapY = cy;
+        const double deltaX = rayX == 0.0 ? 1e30 : std::fabs(1.0 / rayX);
+        const double deltaY = rayY == 0.0 ? 1e30 : std::fabs(1.0 / rayY);
+        int stepX, stepY;
+        double sideX, sideY;
+        if (rayX < 0.0) { stepX = -1; sideX = (cam.px - mapX) * deltaX; }
+        else            { stepX =  1; sideX = (mapX + 1.0 - cam.px) * deltaX; }
+        if (rayY < 0.0) { stepY = -1; sideY = (cam.py - mapY) * deltaY; }
+        else            { stepY =  1; sideY = (mapY + 1.0 - cam.py) * deltaY; }
+
+        for (int step = 0; step < maxSteps; ++step) {
+            if (sideX < sideY) { sideX += deltaX; mapX += stepX; }
+            else               { sideY += deltaY; mapY += stepY; }
+            if (mapX < 0 || mapY < 0 || mapX >= lvl.fw[floor] || mapY >= lvl.fh[floor]) break;
+            if (std::abs(mapX - cx) > maxDistance || std::abs(mapY - cy) > maxDistance) break;
+
+            const uint8_t ct = lvl.cellType(floor, mapX, mapY);
+            bool renderedFace = false;
+            if (cellRendersDoor(ct)) {
+                const bool horiz = doorIsHoriz(ct);
+                const double denom = horiz ? rayY : rayX;
+                if (std::fabs(denom) > 1e-9) {
+                    const double at = horiz ? (mapY + 0.5 - cam.py) / denom
+                                            : (mapX + 0.5 - cam.px) / denom;
+                    if (at > 1e-4) {
+                        const double along = horiz ? cam.px + rayX * at - mapX
+                                                   : cam.py + rayY * at - mapY;
+                        const double halfGap = doorOpen(floor, mapX, mapY) * 0.5;
+                        renderedFace = along >= 0.0 && along <= 1.0 &&
+                                       !(along > 0.5 - halfGap && along < 0.5 + halfGap);
+                    }
+                }
+            } else if (ct >= 2 && ct <= 5) {
+                const bool backslash = ct == 2 || ct == 4;
+                const double denom = backslash ? rayX - rayY : rayX + rayY;
+                if (std::fabs(denom) > 1e-9) {
+                    const double at = backslash ? ((mapX - mapY) - (cam.px - cam.py)) / denom
+                                                : ((mapX + mapY + 1) - (cam.px + cam.py)) / denom;
+                    if (at > 1e-4) {
+                        const double lx = cam.px + rayX * at - mapX;
+                        const double ly = cam.py + rayY * at - mapY;
+                        renderedFace = lx >= -1e-6 && lx <= 1.0 + 1e-6 && ly >= -1e-6 && ly <= 1.0 + 1e-6;
+                    }
+                }
+            } else {
+                renderedFace = cellRenderWall(ct);
+            }
+            if (renderedFace) {
+                // Most faces go through C296.  The extended secret/elevator handlers call
+                // C2DA instead and deliberately put the ordinary-wall class (1) in the map;
+                // the 0x7A render handler C316 is the complementary explicit clear.
+                if (ct == 0x7A) clearBztPauseMapSeenCell(lvl, floor, mapX, mapY);
+                else if (ct < 0x16) markBztPauseSeen(lvl, floor, mapX, mapY, ct);
+                else if (ct == 0x30 || (ct >= 0x79 && ct <= 0x80))
+                    markBztPauseSeen(lvl, floor, mapX, mapY, 1);
+                break;
+            }
+        }
+    }
+}
 
 static uint32_t celltypeColor(uint8_t ct) {
     switch (cellIcon(ct)) {
@@ -102,7 +286,7 @@ static void putNative(FB& fb, int vpX, int vpY, double sc, int nx, int ny, uint3
     for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) fb.put(x, y, col);
 }
 
-static void blitJuneMapSprite(FB& fb, const std::array<uint8_t, 64>& spr, const Palette& pal,
+static void blitMapSprite(FB& fb, const std::array<uint8_t, 64>& spr, const Palette& pal,
                               int vpX, int vpY, double sc, int nx, int ny) {
     for (int r = 0; r < 8; ++r)
         for (int c = 0; c < 8; ++c) {
@@ -112,7 +296,42 @@ static void blitJuneMapSprite(FB& fb, const std::array<uint8_t, 64>& spr, const 
         }
 }
 
-static void drawBztJunePauseMap(FB& fb, const GameData& gd, int ep, int floor, const Camera& cam) {
+static void blitJunePauseInventoryIcon(FB& fb, const GameData& gd, const Inventory* inv,
+                                       int vpX, int vpY, double sc, int id, int nx, int ny) {
+    if (!inv || !inv->has(id) || !inv->iconVisible(id)) return;
+    uint8_t pix[32 * 32];
+    gd.decodeIcon(gd.iconForId(id), pix);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x) {
+            // sub_0106cc copies the icon in two pieces and writes the charge between them.
+            // The six rows at byte 0x68 are tile (0, 3), pixels (0..7, 24..29).
+            // Keep them transparent here: the percent suffix immediately to their right is
+            // part of the icon and remains in place, while the original code fills 1–2 digits.
+            if (x < 8 && y >= 24 && y < 30) continue;
+            uint8_t idx = pix[y * 32 + x] & 15;
+            if (idx) putNative(fb, vpX, vpY, sc, nx + x, ny + y, gd.hudIconPal.c[idx]);
+        }
+
+    // June sub_01acba: inventory charge is 8.8 fixed-point in the ROM and is rendered
+    // as its integer part (1..10). ztpp stores that same value directly; the icon
+    // provides the percent suffix, so a full 10-unit charge displays as "10%".
+    int charge = inv->ammo[id];
+    int cap = ITEMS[id].ammoCap > 0 ? ITEMS[id].ammoCap : 10;
+    if (charge < 0) charge = 0;
+    if (charge > cap) charge = cap;
+    auto digit = [&](int d, int ox) {
+        for (int y = 0; y < 6; ++y)
+            for (int x = 0; x < 4; ++x) {
+                uint8_t idx = gd.digitPx(d, x, y);
+                if (idx) putNative(fb, vpX, vpY, sc, nx + ox + x, ny + 24 + y, gd.hudIconPal.c[idx]);
+            }
+    };
+    if (charge >= 10) digit(charge / 10, 0);   // ROM leaves the tens blank below ten.
+    digit(charge % 10, 4);
+}
+
+static void drawBztJunePauseMap(FB& fb, const GameData& gd, int ep, int floor, const Camera& cam,
+                                const std::vector<std::string>* lines, const Inventory* inv) {
     const Level& lvl = gd.levels[ep];
     if (lvl.floors <= 0) return;
     int fl = floor; if (fl < 0) fl = 0; if (fl >= lvl.floors) fl = lvl.floors - 1;
@@ -131,16 +350,29 @@ static void drawBztJunePauseMap(FB& fb, const GameData& gd, int ep, int floor, c
         }
     }
 
+    // 2B9E loaded the static pause tilemap at E000; 2D40 subsequently prints the
+    // two floor digits into cells E026/E028 (columns 19–20).  The extracted backdrop
+    // misses those opaque Plane-B black tiles, so restore the 16×16 native panel before
+    // drawing the glyphs.  It is a background plate, not a text shadow.
+    for (int y = 0; y < 16; ++y)
+        for (int x = 152; x < 168; ++x)
+            putNative(fb, vpX, vpY, sc, x, y, 0xFF000000u);
+
     const int fw = lvl.fw[fl], fh = lvl.fh[fl];
     int sx = bztPauseMapBaseX(lvl, fl, cam.px) + bztPauseMapScrollX();
     int sy = bztPauseMapBaseY(lvl, fl, cam.py) + bztPauseMapScrollY();
     if (fw <= 32) sx = 0; else { if (sx < 0) sx = 0; if (sx > fw - 32) sx = fw - 32; }
     if (fh <= 32) sy = 0; else { if (sy < 0) sy = 0; if (sy > fh - 32) sy = fh - 32; }
 
+    // sub_003000 divides the packed seen-map address by two.  Thus an odd horizontal scroll
+    // value leaves the map's left pair unchanged until the following tick; the player sprite
+    // uses the same even-aligned displacement in 2e4a.
+    const int mapSx = sx & ~1;
+
     auto nib = [&](int x, int y) -> uint8_t {
         if (x < 0 || y < 0 || x >= fw || y >= fh) return 0;
-        uint8_t ct = lvl.cellType(fl, x, y);
-        uint8_t v = gd.bztMapLut[(size_t)ct];
+        uint8_t seen = bztPauseMapDisplayNibble(lvl, fl, x, y);
+        uint8_t v = gd.bztMapLut[(size_t)seen];
         return (v < 8) ? v : 0;
     };
 
@@ -151,10 +383,10 @@ static void drawBztJunePauseMap(FB& fb, const GameData& gd, int ep, int floor, c
     for (int ty = 0; ty < 16; ++ty)
         for (int tx = 0; tx < 16; ++tx) {
             uint8_t ids[4] = {
-                nib(sx + tx * 2,     sy + ty * 2),
-                nib(sx + tx * 2 + 1, sy + ty * 2),
-                nib(sx + tx * 2,     sy + ty * 2 + 1),
-                nib(sx + tx * 2 + 1, sy + ty * 2 + 1),
+                nib(mapSx + tx * 2,     sy + ty * 2),
+                nib(mapSx + tx * 2 + 1, sy + ty * 2),
+                nib(mapSx + tx * 2,     sy + ty * 2 + 1),
+                nib(mapSx + tx * 2 + 1, sy + ty * 2 + 1),
             };
             for (int q = 0; q < 4; ++q) {
                 const auto& br = gd.bztMapBrick[(size_t)ids[q]];
@@ -169,97 +401,135 @@ static void drawBztJunePauseMap(FB& fb, const GameData& gd, int ep, int floor, c
             }
         }
 
-    int mx = MAP_X + (int)((cam.px - sx) * 4.0) - 4;
-    int my = MAP_Y + (int)((cam.py - sy) * 4.0) - 4;
-    if (mx > MAP_X - 8 && mx < MAP_X + 128 && my > MAP_Y - 8 && my < MAP_Y + 128)
-        blitJuneMapSprite(fb, gd.bztMapPlayerMark, mapPal, vpX, vpY, sc, mx, my);
+    const int playerX = (int)((cam.px - mapSx) * 4.0);
+    const int playerY = (int)((cam.py - sy) * 4.0);
+    const auto ticks60 = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count() * 60 / 1000;
+    // 2e16: the marker is submitted only while VBlank counter bit 4 is set.
+    if ((ticks60 & 0x10) != 0 && playerX > 0 && playerX < 128 && playerY > 0 && playerY < 128)
+        // SAT output in 2e6c/2e84: screen top = X 93 + localX, Y 25 + localY.
+        blitMapSprite(fb, gd.bztMapPlayerMark, mapPal, vpX, vpY, sc, MAP_X - 3 + playerX, MAP_Y + 1 + playerY);
 
-    int gi = ep * 16 + fl;
-    if (gi < 0) gi = 0;
-    if (!gd.levelNames.empty() && gi >= (int)gd.levelNames.size()) gi = (int)gd.levelNames.size() - 1;
-    std::string nm = (!gd.levelNames.empty() && gi >= 0) ? gd.levelNames[gi] : "";
-    if (!nm.empty()) drawTextFontC(fb, vpX + (int)(160 * sc), vpY + (int)(189 * sc), nm.c_str(),
-                                   textPal.c[1], sc > 1.5 ? 2 : 1, gd.fontAlt.have ? &gd.fontAlt : nullptr);
+    // June sub_0104de/010554/0105c2: fixed pause-menu sprites, each 4×4 tiles from VRAM tile 1.
+    // SAT coordinates include the MD +128 bias: vest (274,33), scanner (274,81), flashlight (274,129).
+    blitJunePauseInventoryIcon(fb, gd, inv, vpX, vpY, sc, 3, 274, 33);
+    blitJunePauseInventoryIcon(fb, gd, inv, vpX, vpY, sc, 1, 274, 81);
+    blitJunePauseInventoryIcon(fb, gd, inv, vpX, vpY, sc, 6, 274, 129);
+
+    // 2d40 prints the two-character floor number at E000 (row 0), while 5d11c owns the
+    // three status rows EB00/EC00/ED00.  This is not the ZT password list or a level title.
+    int textScale = (int)(sc + 0.5); if (textScale < 1) textScale = 1;
+    char floorNo[4]; std::snprintf(floorNo, sizeof(floorNo), "%02d", fl + 1);
+    drawTextBigC(fb, vpX + (int)(160 * sc), vpY, floorNo, 0, textScale, false, textPal.c.data());
+    if (lines) {
+        for (int i = 0; i < 3 && i < (int)lines->size(); ++i) {
+            const std::string& line = (*lines)[i];
+            if (!line.empty()) drawTextBigC(fb, vpX + (int)(160 * sc), vpY + (int)((176 + i * 16) * sc),
+                                             line.c_str(), 0, textScale, false, textPal.c.data());
+        }
+    }
 }
 
-// ── МЕНЮ ПАУЗЫ (Tab) — как в оригинале: автокарта этажа на бумаге-PDA + СПИСОК ЭТАЖЕЙ с паролями.
-void drawPauseMap(FB& fb, const GameData& gd, int ep, int floor, const Camera& cam, const std::vector<std::string>* lines) {
+void PauseMapState::open(int progress) {
+    selected = last = std::clamp(progress, 0, 15);
+    repeatAt[0] = repeatAt[1] = 0;
+}
+
+bool PauseMapState::move(int delta, uint64_t frame, bool pressed, bool held) {
+    auto& next = repeatAt[delta > 0];
+    if (!pressed && !held) { next = 0; return false; }
+    if (!pressed && (!next || frame < next)) return false;
+    // The ROM decrements 16 (then 4) until the counter reaches 1.
+    next = pressed ? frame + 15 : next + 3;
+    if (selected + delta < 0 || selected + delta > last) {
+        next = 0;
+        return false;
+    }
+    selected += delta;
+    return true;
+}
+
+std::vector<std::string> PauseMapState::lines(const GameData& gd, int episode, bool secured,
+                                              const std::vector<std::string>& passwords,
+                                              const std::string& episodePassword) const {
+    const auto& map = gd.pauseMap;
+    std::vector<std::string> rows(3);
+    auto field = [](std::string pass) {
+        pass.resize(9, ' ');
+        return pass + "    ";
+    };
+    for (int i = 0; i < 3; ++i) {
+        const int f = selected + i - 1;
+        if (f < 0) {
+            if (!episodePassword.empty())
+                rows[i] = map.episodeLabels[episode == 1 ? 0 : 1] + field(episodePassword);
+        } else if (f <= last && episode >= 0 && episode < 3) {
+            rows[i] = map.labels[episode * 16 + f];
+            if (f == last) rows[i] += map.status[secured];
+            else if (f < int(passwords.size()) && passwords[f] != "*SECURED*") rows[i] += field(passwords[f]);
+            else rows[i] += map.status[1];
+        }
+    }
+    return rows;
+}
+
+void drawPauseMap(FB& fb, const GameData& gd, int ep, int floor, const Camera& cam,
+                  const std::vector<std::string>* lines, const Inventory* inv, bool showPlayer) {
     if (gd.build == Build::BZT_June && !gd.bztMapBg.empty()) {
-        (void)lines;
-        drawBztJunePauseMap(fb, gd, ep, floor, cam);
+        drawBztJunePauseMap(fb, gd, ep, floor, cam, lines, inv);
         return;
     }
-    // МЕНЮ ПАУЗЫ как в ОРИГИНАЛЕ: фон = руки держат карту-PDA (ROM @0x12DD06, gd.pauseBg 320×224),
-    // на поверхность карты рисуется blueprint этажа + позиция игрока + список этажей/паролей сверху.
-    const Level& lvl = gd.levels[ep];
-    int us = uiScale();
-    fb.clear(0xFF000000u);
-    {
-        double sc = (double)FBW/320.0; { double sy=(double)FBH/224.0; if (sy<sc) sc=sy; }   // вписать 320×224
-        int vpW=(int)(320*sc), vpH=(int)(224*sc), vpX=(FBW-vpW)/2, vpY=(FBH-vpH)/2;
-        if (gd.pauseBg.empty()) {                              // фон не вскрыт (ZTU) → тёмная бумага-подложка,
-            fb.rect(vpX, vpY, vpW, vpH, 0xFF04040Au);          //   карта/строки рисуются как обычно ниже
-        } else
-        for (int y=0;y<vpH;++y){ int ny=(int)(y/sc); if(ny>223)ny=223;
-            const uint32_t* src=&gd.pauseBg[(size_t)ny*320];
-            for(int x=0;x<vpW;++x){ int nx=(int)(x/sc); if(nx>319)nx=319; fb.put(vpX+x, vpY+y, src[nx]); } }
-        // КАРТА = РЕАЛЬНЫЕ ТАЙЛЫ ZT (ZT 0x2fa0: клетка celltype → LUT 0xe23e → пул 0x3372 → 4×4 кирпичик;
-        // палитра CRAM линия 3; стены idx1 серый, скосы idx2, двери idx4/5 коричн./красный). Ассеты (mapres::)
-        // сняты из VRAM-эталона MAME. Карта = 16×16 тайлов = 128×128 px на бумаге @экран(96,80), клетка=4×4 px.
-        // ⭐ФОН idx0 = ПРОЗРАЧЕН (пол показывает БУМАГУ pauseBg сквозь себя, как VDP: idx0 = прозрачный; НЕ пурпур!).
-        const int nx0=96, ny0=80, cellN=4; double px=sc; if(px<1)px=1;   // 1 px кирпичика = sc экранных
-        auto fbx=[&](double gx){ return vpX+(int)((nx0+gx*cellN)*sc); }; auto fby=[&](double gy){ return vpY+(int)((ny0+gy*cellN)*sc); };
-        for (int cy=0;cy<lvl.H;++cy) for (int cx=0;cx<lvl.W;++cx) {
-            uint8_t ic = mapres::ICON[lvl.cellType(floor,cx,cy) & 0xFF];  // celltype → иконка-idx
-            if (ic >= (uint8_t)mapres::NBRICK) ic = 0;
-            const uint8_t* br = mapres::BRICK[ic];                        // 4×4 кирпичик
-            for (int r=0;r<4;++r) for (int c=0;c<4;++c) {
-                uint8_t idx = br[r*4+c] & 15; if (idx==0) continue;       // idx0 = ПРОЗРАЧНО (пол → бумага сквозь)
-                uint32_t col = mapres::PAL[idx];
-                int ox=fbx(cx)+(int)(c*px), oy=fby(cy)+(int)(r*px);
-                for(int yy=0;yy<(int)px+1;++yy)for(int xx=0;xx<(int)px+1;++xx) fb.put(ox+xx,oy+yy,col);
-            }
-        }
-        // МАРКЕР ИГРОКА = КРАСНЫЙ КРЕСТИК (ZT тайл 0x19d, VDP-спрайт на позиции игрока), idx0 прозрачен
-        double mpx=fbx(cam.px)-(int)(4*px), mpy=fby(cam.py)-(int)(4*px);   // 8×8 тайл центрирован
-        for (int r=0;r<8;++r) for (int c=0;c<8;++c) {
-            uint8_t v=mapres::MARKER[r*8+c]; if(v==0) continue;           // прозрачный фон крестика
-            uint32_t col=mapres::PAL[v & 15];
-            int ox=(int)(mpx+c*px), oy=(int)(mpy+r*px);
-            for(int yy=0;yy<(int)px+1;++yy)for(int xx=0;xx<(int)px+1;++xx) fb.put(ox+xx,oy+yy,col);
-        }
-        // (ID-карта бойца — НЕ здесь: ROM 2acc рисует её на игровом КОКПИТЕ при загрузке уровня → renderReference)
-        // ⭐ВЕРХ (ROM 5755e/5761e/57d2e): СПИСОК ЭТАЖЕЙ, до 3 видимых строк (nametable rows 1/3/5 → y=8/24/40),
-        // центрирование; пройденный этаж = «<label 576aa> ПАРОЛЬ», текущий = «<label> *SECURED*/*NOT SECURED*».
-        // Строки собирает main (пароли требуют инвентарь). ⚠РЕГИСТРО-КОРРЕКТНО (selFont): пароль CASE-SENSITIVE —
-        //   Font_grph заглавил строчные («LFpb*TnUg»→«LFPB*TNUG») → ввод не совпадал → «неверный пароль».
-        if (lines) {
-            int psc = (int)(sc + 0.5); if (psc < 1) psc = 1;
-            for (int li = 0; li < (int)lines->size() && li < 3; ++li) {
-                const std::string& s = (*lines)[li];
-                if (gd.selFont.have) {
-                    int x = vpX + (int)(160*sc) - (int)s.size()*8*psc/2, y = vpY + (int)((8 + li*16)*sc);
-                    for (char ch : s) {
-                        unsigned uc = (unsigned char)ch;
-                        if (uc >= 0x20 && uc <= 0x7f) { int e = (int)uc - 0x20;
-                            for (int ry = 0; ry < 16; ++ry) for (int rx = 0; rx < 8; ++rx) {
-                                uint8_t idx = gd.selFont.idx[e][ry*8+rx]; if (!idx) continue;
-                                uint32_t col = gd.pauseTextPal.c[idx];
-                                for (int sy = 0; sy < psc; ++sy) for (int sx = 0; sx < psc; ++sx) fb.put(x+rx*psc+sx, y+ry*psc+sy, col);
-                            } }
-                        x += 8*psc;
-                    }
-                } else drawTextBigC(fb, vpX + (int)(160*sc), vpY + (int)((8 + li*16)*sc), s.c_str(), 0, psc, false, gd.pauseTextPal.c.data());
-            }
-        }
-        // НИЗ: короткое имя уровня шрифтом Font2 — цвет = idx1 палитры экранного текста
-        // (ZT: 0x0444 → #575757; June: своя палитра Font_grph/options @0x54222).
-        (void)us;
-        int gi=ep*16+floor; if(gi<0)gi=0; if(!gd.levelNames.empty()&&gi>=(int)gd.levelNames.size())gi=(int)gd.levelNames.size()-1;
-        std::string nm = (!gd.levelNames.empty()&&gi>=0)?gd.levelNames[gi]:"";
-        if (!nm.empty()) drawTextFontC(fb, FBW/2, vpY+(int)(212*sc), nm.c_str(), gd.pauseTextPal.c[1],   // ⭐212: карта до 208 — не наезжает
-                                       sc > 1.5 ? 2 : 1, gd.fontAlt.have ? &gd.fontAlt : nullptr);
+    fb.clear(0xff000000u);
+    if (ep < 0 || ep >= int(gd.levels.size()) || floor < 0 || floor >= gd.levels[ep].floors) return;
+    const auto& lvl = gd.levels[ep];
+    const auto& map = gd.pauseMap;
+    const double scale = std::min(FBW / 320.0, FBH / 224.0);
+    const int left = (FBW - int(320 * scale)) / 2, top = (FBH - int(224 * scale)) / 2;
+    auto pixel = [&](int x, int y, uint32_t color) {
+        putNative(fb, left, top, scale, x, y, color);
+    };
+    if (!gd.pauseBg.empty()) {
+        for (int y = 0; y < 224; ++y)
+            for (int x = 0; x < 320; ++x)
+                pixel(x, y, gd.pauseBg[y * 320 + x]);
     }
+    // PrintVramString clears two tile rows and centers in whole 8-pixel cells.
+    for (int row = 0; lines && row < 3 && row < int(lines->size()); ++row) {
+        const auto& text = (*lines)[row];
+        int x = (20 - int(text.size() / 2)) * 8;
+        for (unsigned char ch : text) {
+            if (ch < 128 && gd.fontBig.supported[ch]) {
+                for (int r = 0; r < 16; ++r)
+                    for (int c = 0; c < 8; ++c) {
+                        const auto idx = gd.fontBig.pix[ch][r][c];
+                        if (idx) pixel(x + c, 8 + row * 16 + r, gd.pauseTextPal.c[idx]);
+                    }
+            }
+            x += 8;
+        }
+    }
+    // $C518 and $CD18 are on the scrolled plane (VSRAM -4). The sprite
+    // and the status rows use screen coordinates without this offset.
+    for (int y = 0; y < 32; ++y) for (int x = 0; x < 32; ++x) {
+        const auto type = map.collision[lvl.cellType(floor, x, y)];
+        if (type >= map.cells.size()) continue;
+        for (int i = 0; i < 16; ++i) {
+            const auto idx = map.cells[type][i];
+            if (idx) pixel(96 + 4 * x + i % 4, 84 + 4 * y + i / 4, map.palette.c[idx]);
+        }
+    }
+    const int id = ep * 16 + floor;
+    if (id < int(map.captions.size())) {
+        int x = 96;
+        for (char ch : map.captions[id]) {
+            int tile = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'A' && ch <= 'Z' ? ch - 'A' + 10 : -1;
+            if (tile >= 0) blitMapSprite(fb, map.smallFont[tile], map.palette, left, top, scale, x, 212);
+            x += 8;
+        }
+    }
+    if (showPlayer)
+        blitMapSprite(fb, map.marker, map.palette, left, top, scale,
+                      93 + int(std::floor(4 * cam.px)), 81 + int(std::floor(4 * cam.py)));
 }
 
 void renderAtlas(FB& fb, const WallBank& wall, const Palette& wallPal) {
@@ -356,19 +626,20 @@ static void blitIconBuf(uint32_t* b, int bw, int bh, int ic, int dx, int dy, int
 // Маркер игрока = тайл 0x351 (маленький «+», жёлтый/оранж), НЕ стрелка. Враги (aggro / все со сканером) = крас.«+».
 void drawGameMap(uint32_t* buf, int bw, int bh, int rx, int ry, int rw, int rh,
                         const Level& lvl, const Camera& cam, const GameData& gd, bool hasScanner) {
-    (void)gd;
     auto put = [&](int x, int y, uint32_t c) { if (x >= 0 && x < bw && y >= 0 && y < bh) buf[(size_t)y * bw + x] = c; };
     const int N = 10, s = rw / N;                                    // 10×10 окно, s px/клетка (=8·scale)
     const int bp = (s / 8 < 1) ? 1 : s / 8;                          // блок на 1 пиксель тайла 8×8
     for (int y = ry; y < ry + rh; ++y) for (int x = rx; x < rx + rw; ++x) put(x, y, radarres::PAL[15]);  // фон = чёрный
+    const int mapW = (cam.floor >= 0 && cam.floor < lvl.floors && lvl.fw[cam.floor] > 0) ? lvl.fw[cam.floor] : lvl.W;
+    const int mapH = (cam.floor >= 0 && cam.floor < lvl.floors && lvl.fh[cam.floor] > 0) ? lvl.fh[cam.floor] : lvl.H;
     int pcx = (int)cam.px, pcy = (int)cam.py;                        // клетка игрока
     int ox = pcx - N / 2, oy = pcy - N / 2;                          // окно центрировано на игроке…
-    if (ox < 0) ox = 0; if (ox > lvl.W - N) ox = lvl.W - N;    // …с кламом к границам карты (как ZT: центр 5..27)
-    if (oy < 0) oy = 0; if (oy > lvl.H - N) oy = lvl.H - N;
+    if (ox < 0) ox = 0; if (ox > mapW - N) ox = std::max(0, mapW - N); // …с кламом к фактическим границам этажа
+    if (oy < 0) oy = 0; if (oy > mapH - N) oy = std::max(0, mapH - N);
     for (int gy = 0; gy < N; ++gy)
         for (int gx = 0; gx < N; ++gx) {
             int mx = ox + gx, my = oy + gy;
-            if (mx < 0 || my < 0 || mx >= lvl.W || my >= lvl.H) continue;
+            if (mx < 0 || my < 0 || mx >= mapW || my >= mapH) continue;
             uint8_t ct = lvl.cellType(cam.floor, mx, my);
             int px0 = rx + gx * s, py0 = ry + gy * s;
             if (mapShowIds()) {                                      // ДЕВ-РЕЖИМ: значок клетки + cell ID тонким шрифтом
@@ -376,7 +647,18 @@ void drawGameMap(uint32_t* buf, int bw, int bh, int rx, int ry, int rw, int rh,
                 drawTinyHexByte(buf, bw, bh, px0 + (s - 7) / 2, py0 + (s - 5) / 2, lvl.cellId(cam.floor, mx, my), 0xFFFFFFFFu);
                 continue;
             }
-            uint8_t ic = mapres::ICON[ct]; if (ic >= 8) ic = 0;      // celltype → иконка 0..7
+            // June E48E..E50C writes a tile for every one of the 10×10 cells.  The
+            // source nibble from $54C4 goes through DC2A first: zero deliberately
+            // selects tile 0, i.e. the empty floor *with its grid*.  Only walls/doors
+            // replace that grid as they become visible; fog is not a black rectangle.
+            uint8_t ic;
+            if (gd.build == Build::BZT_June) {
+                const uint8_t seen = bztPauseMapDisplayNibble(lvl, cam.floor, mx, my);
+                ic = gd.bztMapLut[(size_t)seen];
+            } else {
+                ic = mapres::ICON[ct];                              // celltype → иконка 0..7
+            }
+            if (ic >= 8) ic = 0;
             // ОТКРЫТАЯ ДВЕРЬ → иконка ПОЛА (ZT: при открытии celltype 6/7 → 0x2D/0x2E → icon0; тайл радара
             // меняется с бара на клетку-пол, пока дверь открыта). Открытость в doorMap() (0..1).
             if ((ic == 6 || ic == 7) && doorOpen(cam.floor, mx, my) > 0.01) ic = 0;
@@ -388,10 +670,11 @@ void drawGameMap(uint32_t* buf, int bw, int bh, int rx, int ry, int rw, int rh,
                     put(px0 + tc * bp + xx, py0 + tr * bp + yy, col);
             }
         }
-    // Анимация маркеров (ZT: счётчик -$714a per-frame). pf = кадр пульса (ping-pong 0x34f-0x353), blink = трейл.
-    static unsigned radarTick = 30; ++radarTick;                     // seed 30 → в дампе виден трейл/пульс
-    int  pf    = radarres::PING[(radarTick / 4) & 7];                // кадр пульса (≈15Гц)
-    bool blink = ((radarTick / 6) & 1) != 0;                         // мигание трейла (≈5Гц)
+    // ZT $E930 / ZTU $EDA8: AnimateWalls advances the world tick once per game
+    // update. Both scanner modes use its low three bits and show dots on odd ticks.
+    const int tick = decorFrame();
+    const int pf = radarres::PING[tick & 7];
+    const bool blink = (tick & 1) != 0;
     // Блит тайла-маркера (8×8), центр «+» = тайл-коорд (2,2) → на экранной точке (scx,scy). idx0 прозрачно.
     auto blitTileM = [&](const uint8_t* tile, int scx, int scy) {
         int mx0 = scx - 2 * bp, my0 = scy - 2 * bp;

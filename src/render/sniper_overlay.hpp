@@ -31,6 +31,7 @@
 // порт рисует их в bgAt (только там, где виден фон). Рикошеты pri=1 → поверх кадра (drawHi).
 #pragma once
 #include "rom.hpp"
+#include "tuning.hpp"
 #include "gfx.hpp"     // readPalette (городская палитра 0x2132)
 #include <cstdint>
 #include <cstring>
@@ -51,8 +52,9 @@ inline constexpr size_t TAB_TRAC = 0x297A;    // трассер: 8 записе�
 // ── графика (декод раз на загрузку) ─────────────────────────────────────────
 struct Gfx {
     bool ok = false;
-    uint32_t bld[48][64];    // ARGB; индекс 0 → 0 (прозрачно)
-    uint32_t bank[46][64];
+    Palette city, night;
+    uint8_t bld[48][64];
+    uint8_t bank[46][64];
     int16_t  slot[120];      // @0x2510 (0xF0 байт до 0x2600 хватает: слоты 0..0x13 + перетекание)
     uint16_t roof[47];
     uint16_t snipTile[18];
@@ -60,20 +62,21 @@ struct Gfx {
 };
 inline Gfx& gfx() { static Gfx g; return g; }
 
-inline void decode8x8(const Rom& rom, size_t addr, const Palette& pal, uint32_t out[64]) {
+inline void decode8x8(const Rom& rom, size_t addr, uint8_t out[64]) {
     for (int r = 0; r < 8; ++r)
         for (int c = 0; c < 8; ++c) {
             uint8_t b = rom.u8(addr + r * 4 + (c >> 1));
             uint8_t pix = (c & 1) ? (b & 0xF) : (b >> 4);
-            out[r * 8 + c] = pix ? pal.c[pix] : 0u;          // 0 = прозрачный тексель
+            out[r * 8 + c] = pix;          // 0 = прозрачный тексель
         }
 }
 
-inline bool init(const Rom& rom) {
+inline bool init(const Rom& rom, size_t shift = 0) {
     Gfx& g = gfx();
-    Palette pal = readPalette(rom, PAL_CITY);
-    for (int i = 0; i < 48; ++i) decode8x8(rom, BLD_GFX + (size_t)i * 32, pal, g.bld[i]);
-    for (int i = 0; i < 46; ++i) decode8x8(rom, SNP_GFX + (size_t)i * 32, pal, g.bank[i]);
+    g.city = readPalette(rom, PAL_CITY);
+    g.night = readPalette(rom, 0x20b2);
+    for (int i = 0; i < 48; ++i) decode8x8(rom, BLD_GFX - shift + (size_t)i * 32, g.bld[i]);
+    for (int i = 0; i < 46; ++i) decode8x8(rom, SNP_GFX - shift + (size_t)i * 32, g.bank[i]);
     for (int i = 0; i < 120; ++i) g.slot[i] = (int16_t)rom.u16(TAB_SLOT + (size_t)i * 2);
     for (int i = 0; i < 47;  ++i) g.roof[i] = rom.u16(TAB_ROOF + (size_t)i * 2);
     for (int i = 0; i < 18;  ++i) g.snipTile[i] = rom.u16(TAB_SNIP + (size_t)i * 2);
@@ -211,6 +214,7 @@ inline bool& ovOn() { static bool v = false; return v; }
 template <class TileArr>
 inline void blitSprite(TileArr tiles, int nTiles, int base, int satX, int satY,
                        int w, int h, bool hf, bool vf) {
+    const Palette& pal = nvActive() ? gfx().night : gfx().city;
     uint32_t* ov = ovBuf();
     for (int tc = 0; tc < w; ++tc)
         for (int tr = 0; tr < h; ++tr) {
@@ -223,7 +227,7 @@ inline void blitSprite(TileArr tiles, int nTiles, int base, int satX, int satY,
                     if (!px) continue;
                     int vx = satX - 160 + ox + c, vy = satY - 168 + oy + r;
                     if (vx < 0 || vx >= 256 || vy < 0 || vy >= 80) continue;
-                    ov[vy * 256 + vx] = px;
+                    ov[vy * 256 + vx] = pal.c[px];
                 }
         }
 }
@@ -303,6 +307,7 @@ inline void drawHi(Put put, int vx, int vy, int vw, int vh) {
                 for (int c = 0; c < 8; ++c) {
                     uint32_t px = g.bank[ti][(s.ricVf ? 7 - r : r) * 8 + (s.ricHf ? 7 - c : c)];
                     if (!px) continue;
+                    px = (nvActive() ? g.night : g.city).c[px];
                     int mx = s.ricX - 160 + ox + c, my = s.ricY - 168 + oy + r;   // MD-вью коорд [0,256)×[0,80)
                     if (mx < 0 || mx >= 256 || my < 0 || my >= 80) continue;
                     if (vw == 256 && vh == 80) { put(vx + mx, vy + my, px); continue; }   // референс 1:1

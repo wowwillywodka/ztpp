@@ -8,6 +8,7 @@
 // Подключается ПОСЛЕ ui.hpp (drawTextBig/menu::K/OY/RY), framebuffer.hpp.
 #include "framebuffer.hpp"
 #include "ui.hpp"
+#include "translation.hpp"
 #include "rom/gamedata.hpp"   // SelFont (строчные буквы — пароль регистрозависим)
 #include <string>
 #include <cstddef>
@@ -35,6 +36,7 @@ inline bool isPwChar(char c) {                        // символ входи
 enum Act { A_NONE = 0, A_TYPED, A_DELETED, A_SUBMIT, A_CANCEL };
 
 struct State {
+    const TranslationText* translation = nullptr;
     bool active = false;
     int  cx = 0, cy = 0;         // курсор: cx 0..7 (столбец), cy 0..8 (8 = строка действий DEL/CANCEL/DONE)
     std::string buf;             // введённые символы (макс PW_LEN)
@@ -45,10 +47,13 @@ struct State {
 
     void open()  { active = true; cx = cy = 0; buf.clear(); msg.clear(); msgT = 0; doneClose = false; }
     void close() { active = false; }
-    void fail()  { msg = "INCORRECT PASSWORD"; msgT = 90; msgOk = false; }   // ⭐буфер НЕ очищается (ROM: reprint)
+    void fail()  { msg = translation ? translation->incorrect : "INCORRECT PASSWORD"; msgT = 90; msgOk = false; }
     void ok()    { msg = "PASSWORD ACCEPTED";  msgT = 90; msgOk = true; doneClose = true; }
 
-    char charAt() const { return (cy >= 0 && cy < 8) ? GRID[cy][cx] : 0; }
+    char charAt() const {
+        if (cy < 0 || cy >= 8) return 0;
+        return translation ? translation->keys[cy * 8 + cx] : GRID[cy][cx];
+    }
     int  actZone() const { return cx < 3 ? 0 : (cx < 5 ? 1 : 2); }   // 0=DEL 1=CANCEL 2=DONE
 
     void move(int dx, int dy) {
@@ -133,11 +138,15 @@ inline void render(FB& fb, const SelFont& fnt) {
         for (const char* p = str; *p; ++p) { ch1(x, y, *p, sc); x += 8 * sc; }
     };
 
-    textC(FBW / 2, 14*k, "ENTER PASSWORD", 2*k);
+    const auto* tr = s.translation;
+    textC(FBW / 2, 14*k, tr ? tr->prompt.c_str() : "ENTER PASSWORD", 2*k);
 
     // ⭐ПОЛЕ ВВОДА (вверху, видно набор): 9 слотов, введённое + '_'-плейсхолдеры. Сообщение (ROM 0x58496) на этом же
     //   месте — ТЕМ ЖЕ цветом, что буквы набора (без раскраски принят/ошибка, по просьбе юзера).
-    if (s.msgT > 0 && !s.msg.empty())
+    if (s.msgT > 0 && tr && s.msgOk) {
+        const char* accepted = "ПАРОЛЬ ПРИНЯТ";
+        drawMenuText(fb, (FBW - menuTextWidth(accepted, 2*k))/2, L.bufT, accepted, 2*k);
+    } else if (s.msgT > 0 && !s.msg.empty())
         textC(FBW / 2, L.bufT, s.msg.c_str(), 2*k);
     else {
         std::string disp = s.buf; while ((int)disp.size() < PW_LEN) disp += '_';
@@ -147,12 +156,13 @@ inline void render(FB& fb, const SelFont& fnt) {
     char cell[2] = {0, 0};                                       // СЕТКА 8×8
     for (int r = 0; r < 8; ++r)
         for (int c = 0; c < 8; ++c) {
-            cell[0] = GRID[r][c];
+            cell[0] = tr ? tr->labels[r * 8 + c] : GRID[r][c];
             textC(L.gridL + c * L.cellW + L.cellW / 2, L.gridT + r * L.cellH + 6*k, cell, 2*k);
         }
 
     static const char* ACT[3] = {"DEL", "CANCEL", "DONE"};       // строка действий
-    for (int a = 0; a < 3; ++a) textC(actCenter(L, a), L.actT + 6*k, ACT[a], 2*k);
+    for (int a = 0; a < 3; ++a)
+        textC(actCenter(L, a), L.actT + 6*k, tr ? tr->actions[a].c_str() : ACT[a], 2*k);
 
     // ⭐МАРКЕР — РЕАЛЬНАЯ ГРАФИКА ROM (тайл 0x243 @gd.pwCursor, угол ┌): 4 зеркальные копии по углам ячейки.
     Rect cr = cellRect(L, s.cx, s.cy);
@@ -178,7 +188,8 @@ inline void render(FB& fb, const SelFont& fnt) {
         blk(x0, y1 - th, bl, th); blk(x0, y1 - bl, th, bl); blk(x1 - bl, y1 - th, bl, th); blk(x1 - th, y1 - bl, th, bl);
     }
 
-    drawTextBigC(fb, FBW / 2, 424*k, "ARROWS/CLICK + ENTER  OR TYPE   ESC=CANCEL", 0xFF8090A0u, k, true, nullptr);
+    if (tr) drawLauncherTextC(fb, FBW / 2, 424*k, "СТРЕЛКИ ИЛИ МЫШЬ   ENTER - ВВОД   ESC - ОТМЕНА", 0xFF8090A0u, k);
+    else drawTextBigC(fb, FBW / 2, 424*k, "ARROWS/CLICK + ENTER  OR TYPE   ESC=CANCEL", 0xFF8090A0u, k, true, nullptr);
 }
 
 } // namespace pwscr

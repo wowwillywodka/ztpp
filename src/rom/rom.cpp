@@ -13,12 +13,16 @@ bool Rom::load(const std::string& path) {
 }
 
 int16_t* zAngLUT()   { static int16_t t[1024]; return t; }
+static uint16_t raySlopes[1024];
+const uint16_t* zRaySlopes() { return raySlopes; }
 bool&    zAngLUTok() { static bool b = false; return b; }
 
 void loadZAngLUT(const Rom& rom, size_t base) {
     for (int a = 0; a < 512; ++a) {
         zAngLUT()[a * 2]     = static_cast<int16_t>(rom.u16(base + static_cast<size_t>(a) * 4));
         zAngLUT()[a * 2 + 1] = static_cast<int16_t>(rom.u16(base + static_cast<size_t>(a) * 4 + 2));
+        raySlopes[a * 2] = rom.u16(base + 0x800 + a * 4);
+        raySlopes[a * 2 + 1] = rom.u16(base + 0x802 + a * 4);
     }
     zAngLUTok() = true;
 }

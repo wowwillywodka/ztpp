@@ -23,13 +23,24 @@
 
 enum class Build { ZT, ZTU, BZT_June, BZT_July, ZT_German, Unknown };
 
+constexpr bool isZtCampaign(Build build) {
+    return build == Build::ZT || build == Build::ZT_German;
+}
+
+// Shared gameplay and VDP timing. Campaign, ROM addresses and sound tables stay build-specific.
+constexpr bool usesZtGameplay(Build build) {
+    return isZtCampaign(build) || build == Build::ZTU;
+}
+
 const char* buildName(Build b);   // gamedata.cpp
 // Ключ билда для контура данных (профиль настроек/сейвов): "zt"/"ztu"/"zt_german"/"bzt_june"/"bzt_july"/"unknown".
 const char* buildKey(Build b);    // gamedata.cpp
-// Детекция билда по заголовку ROM (= mdgfx/rom.py::detect_version): серийник @0x180 (-01=релиз;
+// Детекция билда по заголовку ROM (= mdgfx/rom.py::detect_version): серийник @0x180 (-01=релиз, -02=нем.;
 // -00: SUBWAY@0x3170→ZTU, DOCKING BAY@0x30B0→нем., иначе June-прото), ≥3МБ→July-прото.
 // hdr — первые байты файла (нужно ≥0x3200), fileSize — полный размер. Не-ZT MD-ROM → Unknown.
 Build detectBuildFromHeader(const uint8_t* hdr, size_t hdrLen, size_t fileSize);   // gamedata.cpp
+
+bool hasZtLevelLayout(const Rom& rom);
 
 // HUD/кокпит (референс-режим): экран 320×224, вьюпорт 3D-вида = 256×80 @ (32,40) — нативный рендер
 // 128×80 показан ×2 по горизонтали. Раскладка вскрыта по дырке (idx==0) в тайлкарте HUD (ztextractor).
@@ -83,6 +94,16 @@ struct FighterCard {
     int pw = 0, ph = 0;                                 // размер портрета
 };
 
+// Снимок VDP-состояния обработчиков June, которые вызывают 696EE: Plane B
+// остаётся неподвижным фоном, Plane A прокручивается VSRAM и пополняется
+// очередной строкой раз в 16 шагов typewriter-а.  Стадии содержат только
+// непрозрачные пиксели Plane A и потому накладываются на background в рантайме.
+struct JuneTypewriterScreen {
+    std::vector<uint32_t> background;                 // Plane B, 320x224
+    std::vector<std::vector<uint32_t>> planeStages;   // Plane A, 320x512; [0] до первой строки
+    int textRows = 0;                                  // строки ROM до нулевого маркера
+};
+
 struct GameData {
     Build    build = Build::Unknown;
     EngineProfile profile;
@@ -100,12 +121,15 @@ struct GameData {
     WallBank wall;
     WallBank obj;                       // банк графики объектов/декора (0x10E9BE, 66 тайлов 32×32 — тот же формат)
     // ⭐PER-EPISODE ресурсы (BZT June: у каждого эпизода СВОЙ банк стен/палитра/fc-шаблоны — дескрипторы
-    // @0xB9B96; ZT/ZTU: пусто — общий банк). applyEpisodeAssets(ep) переливает в wall/wallPal/fcTemplates.
+    // @0xB9B96; ZT/ZTU: пусто — общий банк). applyEpisodeAssets(ep) переливает текущие банки,
+    // палитры и CLUT. Карточные предметы obj используют wallPal той же записи дескриптора.
     std::vector<WallBank>             wallEp;
     std::vector<WallBank>             objEp;      // June: items_imgs эпизода (66 тайлов, формат = ZT obj-банк)
     std::vector<Palette>              wallPalEp;
+    std::vector<Palette>              nvPalEp;    // June: альтернативная CRAM-палитра эпизода (дескриптор +0x08)
     std::vector<std::vector<uint8_t>> fcTemplatesEp;
-    std::vector<std::vector<uint8_t>> shadeRampsEp;   // June: CLUT-рампы эпизода (дескриптор +0x10)
+    std::vector<std::vector<uint8_t>> shadeRampsEp;   // June: CLUT-рампы стен эпизода (дескриптор +0x10)
+    std::vector<std::vector<uint8_t>> spriteClutEp;   // June: eda0 sprite CLUT, descriptor +0x0C ($5442)
     std::vector<std::vector<uint32_t>> hudEp;         // June: кокпит-HUD эпизода (палитра из дескриптора +0x04)
     std::vector<Palette> heldPalEp;                   // June: палитра held-оружия (линия 1 CRAM эпизода)
     std::vector<Palette> hudIconPalEp;                // June: палитра иконок инвентаря (линия 3)
@@ -114,13 +138,16 @@ struct GameData {
         if (ep < (int)wallEp.size())        wall        = wallEp[ep];
         if (ep < (int)objEp.size())         obj         = objEp[ep];
         if (ep < (int)wallPalEp.size())     wallPal     = wallPalEp[ep];
+        if (ep < (int)nvPalEp.size())       nvPal       = nvPalEp[ep];
         if (ep < (int)fcTemplatesEp.size()) fcTemplates = fcTemplatesEp[ep];
         if (ep < (int)shadeRampsEp.size())  shadeRamps  = shadeRampsEp[ep];
+        if (ep < (int)spriteClutEp.size())  g_spriteClut().set(spriteClutEp[ep]);
         if (ep < (int)hudEp.size() && !hudEp[ep].empty()) hud = hudEp[ep];
         if (ep < (int)heldPalEp.size())    heldPal    = heldPalEp[ep];
         if (ep < (int)hudIconPalEp.size()) hudIconPal = hudIconPalEp[ep];
     }
     Panorama bgCity, bgSpace;
+    std::vector<Panorama> bgEp;          // June: Plan A/panorama is selected by episode descriptor.
     std::vector<uint8_t> shadeRamps;    // копия ROM-региона рамп (база 0x3392, 0x1000 б)
     std::vector<uint8_t> fcTemplates;   // шаблоны пол/потолок: 5 env × 0xA0 б (по env-индексу 0..4)
     std::vector<uint32_t> hud;          // HUD/кокпит 320×224 ARGB (референс-режим); пусто если нет
@@ -133,8 +160,16 @@ struct GameData {
     // ⭐ID-КАРТЫ ОТРЯДА U-RON (пауза-экран Tab, ROM 2acc: таблица 0x2CC8[$FF1030] → блиттер 0x1F72 @(192,128)):
     std::vector<std::vector<uint32_t>> idCards;   // 5 карт 128×96 ARGB (idx0 прозрачен); пусто = не декодированы
     int idcW = 0, idcH = 0;             // размер карты в px (ZT 128×96)
-    std::vector<std::string> levelNames; // имена уровней (ZT @0x30b3, 16 симв./шт, 48 = 3 эп × 16 этажей)
-    std::vector<std::string> pauseNames; // ⭐длинные имена пауза-списка (ZT @0x576aa, 25 б/шт «NAME LEVEL N : », 48)
+    std::vector<std::string> levelNames; // имена уровней (ZT @0x30b2, 16 симв./шт, 48 = 3 эп × 16 этажей)
+    struct PauseMapAssets {
+        Palette palette;
+        std::array<uint8_t, 256> collision{};
+        std::array<std::array<uint8_t, 16>, 8> cells{};
+        std::array<uint8_t, 64> marker{};
+        std::array<std::array<uint8_t, 64>, 36> smallFont{};
+        std::array<std::string, 48> captions, labels;
+        std::array<std::string, 2> status, episodeLabels;
+    } pauseMap;
     // ⭐СТАРТОВЫЕ ЗАСТАВКИ (ROM boot 0x976): копирайт-экран (0x116DBE, fade) + TECHNOPOP-анимация (22 кадра
     // 0x2057E.., палитра 0x1FC3E) — анимированное интро при запуске (1efd2). Каждый кадр = 320×224 ARGB.
     std::vector<uint32_t>              copyrightScreen;   // экран копирайта Technopop (0x116DBE); пусто если нет
@@ -151,32 +186,59 @@ struct GameData {
     // ⭐ТИТУЛ-АНИМАЦИЯ (лента+лучи+глоу, рендерер title_fx.hpp): сырые ROM-блоки
     std::vector<uint8_t> titleGfxBlk;     // [0x119B8E..0x125100): тайл-банки + NT ленты/лучей + спрайт-тайлы
     std::vector<uint8_t> titleTabBlk;     // [0x1D400..0x1DE00): SAT/стримы пульса/палитры/глоу-таблицы
+    // June (23-06-1995): готовые VDP-кадры, собранные только из вызовов
+    // 055682/064B24/064E3A/064F1C.  Это не перерисованные портом интерфейсы.
+    std::vector<uint32_t> juneTitleBg;       // 055682 до появления команд
+    std::vector<uint32_t> juneTitleMenu;     // 055682 + 64FAA: Build/Start/Options
+    std::vector<uint32_t> juneTitleCursor;   // 05576E: SAT tile 4AE, 16x8 with alpha
+    std::vector<uint32_t> juneOptionsBg;     // A8FD8: native Options labels and default values
+    std::vector<uint32_t> juneOptionsCursor; // A90CE: SAT tile 4AE on CRAM line 0
+    std::vector<uint32_t> juneOptionsGlyphs; // 64FAA glyphs, 96 × 8 × 16, CRAM line 3
+    std::vector<std::vector<uint32_t>> juneSelectPages;
+    std::vector<std::vector<uint32_t>> juneSelectDeadPages;
     // ОРУЖИЕ В РУКАХ (held-графика FPS-вида): VDP-спрайты 8×8 column-major. Банк = N блоков
     // по 0x2A0=672 б = 21 тайл (тело 12 + кадр выстрела 9). Палитра — спрайт-линия эпизода (ZT 0x20D2).
+    Palette  nvHeldPal;                 // Rev A CRAM line 1 during night vision
     Palette  heldPal;                   // палитра оружия в руках (синие перчатки/серебро/вспышка)
     std::vector<uint8_t> heldGfx;       // банк held-графики: heldBlocks × 672 б (от 0x16C2B8 в ZT)
+    std::array<std::array<uint8_t, 64>, 5> laserDots{}; // Rev A cockpit tiles $354..$358
     int      heldBlocks = 0;            // число уникальных блоков графики (ZT 9: кулаки + 8 стволов)
     std::vector<uint8_t> fistAction;    // блок ДЕЙСТВИЯ кулаков (замах/удар/кик, @0x16c038=heldBank−0x280); idle=0x16c2b8
     uint8_t  heldBlockForId[15] = {0};  // weapon-id (0..14) → индекс блока графики (таблица @0x11C98)
+    // BZT June: фактическая VRAM-раскладка кулаков. 16 тайлов hands_h идут с 0x4EF,
+    // затем 12 hand_punch_h с 0x4FF и 9 hand3_h с 0x50B; leg_kick_h временно заменяет
+    // первые 21 тайл во время удара ногой.
+    std::vector<uint8_t> juneHandsGfx;  // образ VRAM 0x4EF..0x513 (37 тайлов)
+    std::vector<uint8_t> juneLegKickGfx;// leg_kick_h, 21 тайл
     // HUD-ИКОНКИ ИНВЕНТАРЯ: банк 0x15846E (14 иконок 0..13 = weapon-id 1..14), картинка+«0%» запечены
-    // в 32×32 (16 тайлов 8×8, 4×4 COLUMN-MAJOR), шаг 0x200. Палитра — та же heldPal (0x20D2).
+    // в 32×32 (16 тайлов 8×8, 4×4 COLUMN-MAJOR), шаг 0x200. В ZT — линия CRAM 3.
     std::vector<uint8_t> hudIcons;      // банк иконок: hudIconCount × 0x200 б
     int      hudIconCount = 0;
-    Palette  hudIconPal;                // палитра HUD-иконок (ZT = heldPal 0x20D2; June = линия 3 палитры эпизода)
+    Palette  hudIconPal;                // палитра HUD-иконок (ZT = 0x20D2; June = линия 3 палитры эпизода)
     ZtFont   font;                      // Letters (A-Z 0-9 . - : ?) — нижний-левый HUD-инфо
     ZtFont   fontNum;                   // Numbers (0-9) — HP / счётчик врагов на HUD
     ZtFont   fontAlt;                   // Font2 (0-9 A-Z) — название уровня (пауза)
     ZtFontBig fontBig;                  // Font_grph 8×16 (цветной+палитра) — меню/настройки/сюжет/пауза
-    std::vector<FighterCard> fighters;  // 5 бойцов PLANET DEFENSE CORPS (экран выбора; текст @0xC6B36)
+    // ZT/ZTU: PLANET DEFENSE CORPS @0xC6B36/0x974D6; June: пять досье
+    // из sub_064E3A @0x6503C. У обоих форматов одинаковый шаг 0x13E.
+    std::vector<FighterCard> fighters;
     SelFont  selFont;                   // фирменный шрифт экрана выбора (8×16, засечки, градиент)
     uint16_t startInv[5][4] = {};       // СТАРТОВЫЙ ИНВЕНТАРЬ по бойцу (ZT @0xF98): 2 пары (id, count 8.8). RAMOS=пусто (кулаки)
     // ⭐ПОЕЗД МЕТРО ZTU (FSM 0xDE8DA, см. train.hpp): скрипты текстур ROM 0xDE578..0xDE7E0 (0x268 Б).
     std::vector<uint8_t> trainScript;   // пусто = подсистемы нет (все билды кроме ZTU)
+    // ⭐BZT June, эпизод 3: отдельный поезд между этажами (BA1AE/BA258). Две таблицы по 24×8
+    // байт меняют texorder клеток DA..E1 во время прибытия/отъезда; маршрут хранится в Level::trainStopsT.
+    std::vector<uint8_t> juneTrainArrive;
+    std::vector<uint8_t> juneTrainDepart;
     // ⭐ЗАСТАВКИ/БРИФИНГИ (ZT @0xCB1E4): скроллящийся текст поверх фона. Фон = MD nametable 40×28, 64-цвет палитра
     // (линии 0-1 из screen-pal, линии 2-3 из общей 0xCD47A). Текст = палитра-линия 3 (шрифт-LUT 0xCD30E).
     struct Briefing { std::vector<std::string> lines; std::vector<uint32_t> bg; int bgW = 0, bgH = 0;
                       uint32_t textCol[16] = {}; };   // палитра текста (линия 3) для перекраски selFont глифов
     std::vector<Briefing> briefings;    // индекс = Brief enum (intro/mission/decoy/central/subbase/victory/badend1/badend2)
+    // 68F54[0] is the DAY 1 screen between Start and 64958; handler #5 is
+    // the per-episode all-soldiers-dead sequence.  Both use 696EE verbatim.
+    JuneTypewriterScreen juneDayOne;
+    std::array<JuneTypewriterScreen, 3> juneGameOver;
     uint32_t selBg = 0xFF000000u;       // ФОН экрана выбора (backdrop CRAM[0], светло-серый ~218)
     std::vector<uint32_t> selArrow;     // спрайт СТРЕЛКА (24×32, ARGB, палитра 1 жёлтая); ↓ = vflip
     std::vector<uint32_t> selPush;      // спрайт "PUSH START TO SELECT" (32×32, ARGB)
@@ -195,6 +257,7 @@ struct GameData {
     uint8_t  digitFont[0x78] = {0};
     // GEMS-банки звука per-build (передаются в snd::load; ZT-дефолты)
     size_t sndSamp = 0x5E51C, sndPatch = 0x5A804, sndSeq = 0x5B0CC, sndSfx = 0xC5EB4;
+    int    sndSfxCount = 0xA5;
     bool valid = false;
 
     // пиксель (px 0..3, row 0..5) цифры d (0..9) → индекс палитры (heldPal)
@@ -224,7 +287,14 @@ struct GameData {
     }
 
     int episodes() const { return (int)levels.size(); }
-    const Panorama* bgForEpisode(int ep) const { return (ep == 1) ? &bgCity : &bgSpace; }
+    const Panorama* bgForEpisode(int ep) const {
+        if (!bgEp.empty()) {
+            if (ep < 0) ep = 0;
+            if (ep >= (int)bgEp.size()) ep = (int)bgEp.size() - 1;
+            return &bgEp[(size_t)ep];
+        }
+        return (ep == 1) ? &bgCity : &bgSpace;
+    }
 };
 
 // ── Наполнение из ROM (детект билда → per-build адреса/форматы; адреса ТОЛЬКО в gamedata.cpp) ──
