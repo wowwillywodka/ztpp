@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Сборка прототипа ztpp. Требуется: cmake, clang, SDL2 (brew install sdl2).
+# Сборка прототипа ztpp. Требуется: cmake, clang, SDL2 (на macOS собирается автоматически).
 set -euo pipefail
 cd "$(dirname "$0")"
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

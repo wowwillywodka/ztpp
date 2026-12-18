@@ -1,4 +1,19 @@
 cmake_minimum_required(VERSION 3.16)
+
+# Set the deployment target before project() checks the compilers. A universal
+# build shares the Apple Silicon baseline. Respect explicit local overrides.
+if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
+  set(ztpp_arch "${CMAKE_OSX_ARCHITECTURES}")
+  if(NOT ztpp_arch)
+    execute_process(COMMAND uname -m OUTPUT_VARIABLE ztpp_arch OUTPUT_STRIP_TRAILING_WHITESPACE)
+  endif()
+  if(ztpp_arch STREQUAL "x86_64")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Minimum macOS version" FORCE)
+  else()
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version" FORCE)
+  endif()
+endif()
+
 # ⭐ВЕРСИЯ ПРОЕКТА — источник истины (транслируется в код дефайном ZTPP_VERSION; см. src/version.hpp)
 project(ztpp VERSION 0.8.1 LANGUAGES CXX C)
 
@@ -63,21 +78,43 @@ target_compile_definitions(ztpp PRIVATE ZTPP_VERSION="${PROJECT_VERSION}")
 if(ZTPP_NO_SDL)
   target_compile_definitions(ztpp PRIVATE ZTPP_NO_SDL)
 else()
-  # SDL2 ставится через Homebrew: `brew install sdl2`.
-  # Предпочитаем pkg-config: даёт dylib с абсолютным install-name (find_package на macOS
-  # цепляет SDL2.framework через @rpath без RPATH -> ошибка загрузки в рантайме).
-  find_package(PkgConfig QUIET)
-  if(PkgConfig_FOUND)
-    pkg_check_modules(SDL2 QUIET IMPORTED_TARGET sdl2)
+  if(APPLE)
+    enable_language(OBJC OBJCXX)
   endif()
-  if(TARGET PkgConfig::SDL2)
-    set(ZTPP_SDL_TARGET PkgConfig::SDL2)
+  # Homebrew's SDL2 compatibility layer can load SDL3 built for a newer OS.
+  # Build native SDL2 with the same SDK and target as the game for distribution.
+  option(ZTPP_BUNDLED_SDL2 "Build static SDL2 for portable macOS binaries" ${APPLE})
+  if(APPLE AND ZTPP_BUNDLED_SDL2)
+    if(CMAKE_VERSION VERSION_LESS 3.24)
+      message(FATAL_ERROR "Building SDL2 on macOS requires CMake 3.24+ (or use -DZTPP_BUNDLED_SDL2=OFF with system SDL2)")
+    endif()
+    include(FetchContent)
+    FetchContent_Declare(SDL2
+      URL https://www.libsdl.org/release/SDL2-2.32.10.tar.gz
+      DOWNLOAD_EXTRACT_TIMESTAMP FALSE
+      URL_HASH SHA256=5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165)
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(SDL2)
+    set(ZTPP_SDL_TARGET SDL2::SDL2-static)
   else()
-    find_package(SDL2 REQUIRED)
-    set(ZTPP_SDL_TARGET SDL2::SDL2)
-    # rpath для Homebrew SDL2 на macOS (framework-линковка); на Linux/Windows не нужно
-    if(APPLE)
-      set_target_properties(ztpp PROPERTIES BUILD_RPATH "/opt/homebrew/lib;/usr/local/lib")
+    # SDL2 ставится через Homebrew: `brew install sdl2`.
+    # Предпочитаем pkg-config: даёт dylib с абсолютным install-name (find_package на macOS
+    # цепляет SDL2.framework через @rpath без RPATH -> ошибка загрузки в рантайме).
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+      pkg_check_modules(SDL2 QUIET IMPORTED_TARGET sdl2)
+    endif()
+    if(TARGET PkgConfig::SDL2)
+      set(ZTPP_SDL_TARGET PkgConfig::SDL2)
+    else()
+      find_package(SDL2 REQUIRED)
+      set(ZTPP_SDL_TARGET SDL2::SDL2)
+      # rpath для Homebrew SDL2 на macOS (framework-линковка); на Linux/Windows не нужно
+      if(APPLE)
+        set_target_properties(ztpp PROPERTIES BUILD_RPATH "/opt/homebrew/lib;/usr/local/lib")
+      endif()
     endif()
   endif()
   # Share the decoder implementation across the port and audio tests.
@@ -106,7 +143,6 @@ endif()
 # (NSWindow/NSTableView/NSOpenPanel) вместо самодельного SDL-фреймбуфера. launcher::run()
 # в launcher.hpp сам выбирает runNative() (этот .mm) на APPLE или runSdl() на прочих ОС.
 if(APPLE AND NOT ZTPP_NO_SDL)
-  enable_language(OBJCXX)
   target_sources(ztpp PRIVATE ${CMAKE_SOURCE_DIR}/src/launcher_osx.mm)
   set_source_files_properties(${CMAKE_SOURCE_DIR}/src/launcher_osx.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc")

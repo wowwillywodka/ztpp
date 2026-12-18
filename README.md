@@ -23,6 +23,9 @@ stairs, elevators and the Underground subway sequence.
 
 ## Quick start
 
+On Mac, choose **x86_64** for Intel (macOS 10.15 Catalina or later) or **arm64** for
+Apple Silicon (macOS 11 Big Sur or later). The release binaries include SDL2.
+
 1. ROMs are not included. ZTPP scans `.gen`, `.bin` and `.md` files next to the executable.
    The interleaved `.smd` format is unsupported.
 2. Start `ztpp` without arguments to open the launcher. Select a ROM from the list,
@@ -217,7 +220,7 @@ Use a C++17 compiler, CMake 3.16 or later and SDL2.
 
 | Platform | SDL2 setup |
 | --- | --- |
-| macOS | `brew install sdl2` |
+| macOS | Xcode Command Line Tools and CMake 3.24+. CMake downloads and verifies SDL2 on first build. |
 | Debian / Ubuntu | `sudo apt install libsdl2-dev`. Add `libgtk-3-dev` and `pkg-config` for the GTK launcher. |
 | Windows | `vcpkg install sdl2` or `pacman -S mingw-w64-x86_64-SDL2` in MSYS2 MinGW64 |
 
@@ -232,7 +235,12 @@ cd build
 ./ztpp
 ```
 
-On macOS, `./build.sh` also builds the executable. With vcpkg, add
+On macOS, `./build.sh` builds for the current Mac. Use `./build_macos_arm64.sh` or
+`./build_macos_x86_64.sh` to produce a portable ZIP in `dist/`. For an offline build,
+set `-DFETCHCONTENT_SOURCE_DIR_SDL2=/path/to/SDL2-2.32.10` to an extracted source tree.
+Local builds can use system SDL2 with `-DZTPP_BUNDLED_SDL2=OFF`.
+
+With vcpkg, add
 `-DCMAKE_TOOLCHAIN_FILE="<vcpkg>/scripts/buildsystems/vcpkg.cmake"` to the configure command.
 Visual Studio normally places the executable in `build/Release/ztpp.exe`.
 
@@ -324,6 +332,9 @@ ZTPP — порт **Zero Tolerance** и **Zero Tolerance Underground** с Sega M
 [Быстрый старт](#быстрый-старт) · [Сохранения](#rom-и-сохранения) · [Клавиатура и мышь](#клавиатура-и-мышь) · [Изображение](#изображение-и-игровой-процесс) · [Звук](#звук) · [Геймпады](#геймпады) · [Цели проекта](#цели-проекта)
 
 ## Быстрый старт
+
+Для Mac с процессором Intel выбирайте **x86_64** (от macOS 10.15 Catalina),
+для Apple Silicon — **arm64** (от macOS 11 Big Sur). SDL2 уже входит в сборку.
 
 1. ROM в комплект не входит. Лаунчер ищет файлы `.gen`, `.bin` и `.md` рядом с исполняемым
    файлом. Формат `.smd` с чередованием блоков не поддерживается.
@@ -534,7 +545,7 @@ X или Delete очищает выбранное назначение. У бы�
 
 | Платформа | Установка SDL2 |
 | --- | --- |
-| macOS | `brew install sdl2` |
+| macOS | Xcode Command Line Tools и CMake 3.24+. При первой сборке CMake скачает SDL2 и проверит контрольную сумму. |
 | Debian / Ubuntu | `sudo apt install libsdl2-dev`. Для лаунчера GTK добавьте `libgtk-3-dev` и `pkg-config`. |
 | Windows | `vcpkg install sdl2` или `pacman -S mingw-w64-x86_64-SDL2` в MSYS2 MinGW64 |
 
@@ -549,7 +560,13 @@ cd build
 ./ztpp
 ```
 
-На macOS для сборки также подойдёт `./build.sh`. Если используете vcpkg, добавьте
+На macOS команда `./build.sh` собирает игру под архитектуру текущего Mac.
+Для переносимого ZIP-архива в `dist/` запустите `./build_macos_arm64.sh` или
+`./build_macos_x86_64.sh`. Для сборки без сети укажите папку с распакованными
+исходниками SDL2 через `-DFETCHCONTENT_SOURCE_DIR_SDL2=/path/to/SDL2-2.32.10`.
+Для локального запуска можно выбрать системную SDL2 через `-DZTPP_BUNDLED_SDL2=OFF`.
+
+Если используете vcpkg, добавьте
 `-DCMAKE_TOOLCHAIN_FILE="<vcpkg>/scripts/buildsystems/vcpkg.cmake"` к команде конфигурации.
 В Visual Studio исполняемый файл обычно находится в `build/Release/ztpp.exe`.
 
