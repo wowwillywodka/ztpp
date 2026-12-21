@@ -1,6 +1,7 @@
 #pragma once
 // Экранное меню настроек (ESC) с кликабельными мышью элементами + сохранение/загрузка в файл.
 // Подключается ПОСЛЕ объявления FB в main.cpp (использует FB).
+#include "game_view.hpp"
 #include "framebuffer.hpp"   // FB (меню/текст рисуются в framebuffer)
 #include "font8x8.hpp"
 #include "tuning.hpp"     // playerPhysics/gameDistOctagonal — тумблеры reference-точности (меню)
@@ -13,14 +14,23 @@
 #include <string>
 
 // ---- Настройки ПРЕЗЕНТАЦИИ (вариант A: внутренний рендер фикс., меняем только финальный блит в окно) ----
-//   aspect: 0 = 4:3 (как ЭЛТ-оригинал), 1 = 1:1 (квадратный пиксель, чётко), 2 = stretch (на всё окно), 3 = 16:10.
+// Stored as aspect_mode in game profiles. Append new formats without renumbering existing ones.
+enum PresentationAspect { AspectCRT, AspectSquare, AspectStretch, Aspect16x10, Aspect16x9, AspectCount };
 //   filter: false = nearest (чёткие пиксели), true = linear (сглаживание). fullscreen — borderless desktop.
+bool selectGameView(const char* option);
+GameView& gameView();
+void cycleGameView(int direction);
+const char* gameViewName();
+const gameview::Style& gameViewStyle();
+bool selectShading(const char* option);
+bool selectGradient(const char* option);
+void cycleShading(int direction);
+void cycleGradient(int direction);
 inline int&  presentAspect()     { static int a = 0; return a; }
 inline bool& presentLinear()     { static bool l = false; return l; }
 inline bool& presentFullscreen() { static bool f = false; return f; }
-inline const char* presentAspectName() {
-    switch (presentAspect()) { case 1: return "1:1 (square)"; case 2: return "Stretch"; case 3: return "16:10"; default: return "4:3 (CRT)"; }
-}
+const char* presentAspectName();
+void cycleAspect(int direction);
 // Карта: показывать cell ID (hex-код клетки) поверх значков. Переключается в настройках.
 inline bool& mapShowIds() { static bool s = false; return s; }
 // TAB-карта: false = МЕНЮ ПАУЗЫ (хедер здание/этаж + SECURED, как ориг.); true = плоская FULL MAP. Тумблер настроек.
@@ -89,7 +99,7 @@ inline const uint32_t* g_uiOptArrow = nullptr;
 // ⭐КУРСОР-СКОБКА ЭКРАНА ПАРОЛЯ (ROM тайл 0x243, 8×8 ARGB @gd.pwCursor) или nullptr → векторные уголки.
 inline const uint32_t* g_pwCursor = nullptr;
 
-inline bool& menuPreGame() { static bool p = false; return p; }   // ⭐OPTIONS открыты ДО геймплея (с титула) → показывать PASSWORD
+inline bool& menuPreGame() { static bool p = false; return p; }   // ⭐OPTIONS открыты ДО геймплея (с титула) → показывать PASSWORD и LOAD GAME
 
 // mono=true → все непрозрачные пиксели глифа красятся в col; palOv → рендер родными ИНДЕКСАМИ глифа через
 // ДРУГУЮ CRAM-линию (напр. пауза: глифы 57bc2 несут pal2 → 0x2132, gd.pauseTextPal); иначе родная жёлтая.
@@ -174,7 +184,7 @@ inline void fbFadeOutMD(FB& fb, int t) {
     }
 }
 
-void fbFadeGameplayIn(FB& fb, int vblank);
+void fbFadeGameplayIn(FB& fb, int vblank, bool expanded);
 
 // BZT June $54078: one component changes by one Mega Drive colour step (2 in
 // CRAM) every other VBlank; components rotate 1,2,0.  Once no component changes,
@@ -211,6 +221,7 @@ inline void fbBox(FB& fb, const Rect& r, uint32_t fill, uint32_t border) {
 // Port menus share the 320x224 presentation area with the original screens.
 inline int& menuMode() { static int m = 0; return m; }       // 0=корень, 1=OPTIONS, 2=DEBUG, 3=SAVE, 4=LOAD, 5=ABOUT
 namespace menu {
+    const int CUSTOM_PAGE = 5;
     const int PAD_PAGE = 4;
     const int NPAGE_OPT = PAD_PAGE + 1;
     const int NPAGE_DBG = 2;                                 // DEBUG: 2 страницы тумблеров/ползунков
@@ -246,7 +257,9 @@ enum MenuAction {
     MA_NEWGAME, MA_OPTIONS, MA_DEBUG, MA_BACK,           // ⭐корневое ESC-меню / возврат из подменю
     MA_SAVEGAME, MA_LOADGAME,                            // ⭐корень: открыть меню слотов SAVE/LOAD
     MA_CAMERA_INTERP, MA_SB_DEC, MA_SB_INC, MA_SB_BAR,   // camera interpolation and simulation rate
-    MA_LANGUAGE, MA_MEGA_SCALING, MA_ENEMY_COUNT,
+    MA_LANGUAGE, MA_MEGA_SCALING, MA_ENEMY_COUNT, MA_VIEW, MA_PREV_VIEW,
+    MA_SHADING, MA_PREV_SHADING, MA_GRADIENT, MA_PREV_GRADIENT,
+    MA_CUSTOM, MA_CUSTOM_BACK,
     MA_INTRES,                                           // ⭐эксперимент: внутр. разрешение вида (SSAA 1..4)
     MA_PASSWORD,                                         // ⭐корень ESC: открыть экран ввода пароля (ROM 58054)
     MA_ABOUT,                                            // ⭐корень ESC: экран ABOUT (версия/инфо о порте)
@@ -261,6 +274,14 @@ namespace menu {
     void move(int direction, int page, bool bzt);
     MenuAction activate(int direction, int page, bool bzt);
     void resetCursor();
+}
+namespace menu::editor {
+    void open();
+    void move(int direction);
+    void page(int direction);
+    MenuAction change(int direction,int multiplier=1);
+    MenuAction mouse(int x,int y,bool click);
+    void draw(FB&, const char* status);
 }
 MenuAction menuHit(int mx, int my, int page, bool bztBuild, double& frac);
 

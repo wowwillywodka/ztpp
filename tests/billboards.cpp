@@ -120,7 +120,7 @@ static void pointSampling() {
     auto draw = [&](bool mirror, bool hideRight) {
         std::fill_n(pixels, 4, 0xff0000ff);
         drawSmoothSprite(2, 2, {mirror ? -29.75 : .25, .5, 32, 32},
-            {nullptr, tile, mirror}, pal, [](int) -> const uint8_t* { return nullptr; },
+            {nullptr, tile, mirror}, pal, [](int) { return TexelLight{}; },
             [&](int x) { return hideRight && x == 1; },
             [&](int x, int y, uint32_t c) { pixels[y*2+x] = c; });
         assert(pixels[0] == pal.c[mirror ? 2 : 1]);
@@ -135,7 +135,7 @@ static void pointSampling() {
     tile[32] = 0x10;
     pixels[0] = pixels[1] = 0;
     drawSmoothSprite(2, 1, {0, 0, 64./3, 32}, {nullptr, tile, false}, pal,
-        [](int) -> const uint8_t* { return nullptr; }, [](int) { return false; },
+        [](int) { return TexelLight{}; }, [](int) { return false; },
         [&](int x, int, uint32_t c) { pixels[x] = c; });
     assert(pixels[0] == pal.c[1] && pixels[1] == pal.c[1]);
     EnemySprite frame;

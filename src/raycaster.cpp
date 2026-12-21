@@ -190,6 +190,17 @@ Camera rcWalkingView(const Camera& c) {
     return view;
 }
 
+// Wall discovery uses the 8.8 camera. Retain its eye offset while restoring
+// the fractional part of the camera position for Mega Scaling.
+Camera rcSpriteEye(const Camera& eye, const Camera& camera) {
+    Camera sprites = eye;
+    if (faCamBack() && megaScaling() && ztReleaseEffects()) {
+        sprites.px += camera.px - std::round(camera.px * 256) / 256;
+        sprites.py += camera.py - std::round(camera.py * 256) / 256;
+    }
+    return sprites;
+}
+
 void rcOffsetEye(Camera& c) {
     if (zAngLUTok() && c.angI >= 0 && c.yawFraction == 0) {
         const auto* dir = zAngLUT() + 2 * c.angI;

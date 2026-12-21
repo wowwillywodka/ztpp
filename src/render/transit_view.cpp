@@ -76,14 +76,14 @@ void Geometry::edge(int x, int y, int side, int mode) {
 // $BC90. Use the same grid crossings for wall discovery and dormant enemies.
 // The simulation traces its own fan, independent of render FPS and resolution.
 template<class Visit>
-static void traceFan(const Camera& eye, int cameraType, int env, Visit visit) {
+static void traceFan(const Camera& eye, int cameraType, int env, Visit visit, int halfAngle = 0) {
     const int cx = int(eye.px), cy = int(eye.py);
     const int yaw = eye.angI >= 0 ? eye.angI : (int(std::lround(camDirToAng512(eye))) + 128) & 511;
     const int fx = int(std::lround(eye.px * 256)) & 255;
     const int fy = int(std::lround(eye.py * 256)) & 255;
-    const int rayStep = cameraType >= 6 && env == 0 ? 1 : 2;
-    for (int ray = 0; ray <= 128; ray += rayStep) {
-        const int angle = (yaw + zFanLUT()[ray]) & 511;
+    const int rayStep = halfAngle || (cameraType >= 6 && env == 0) ? 1 : 2;
+    for (int ray = 0; ray <= (halfAngle ? 2*halfAngle : 128); ray += rayStep) {
+        const int angle = (yaw + (halfAngle ? ray-halfAngle : zFanLUT()[ray])) & 511;
         const int sx = (angle > 0 && angle < 256) - (angle > 256);
         const int sy = (angle > 128 && angle < 384) - (angle < 128 || angle > 384);
         const int xSide = sx > 0 ? 1 : 2, ySide = sy > 0 ? 0 : 3;
@@ -162,7 +162,7 @@ void BillboardQueue::removeActor() {
     heap[i] = last;
 }
 
-const std::vector<int>& BillboardQueue::drawOrder(const Camera& eye, const Level& level, int distance) {
+const std::vector<int>& BillboardQueue::drawOrder(const Camera& eye, const Level& level, int distance, int halfAngle) {
     std::array<Entry, 20> discovered;
     size_t count = 0;
     const int cx = int(eye.px), cy = int(eye.py);
@@ -181,7 +181,7 @@ const std::vector<int>& BillboardQueue::drawOrder(const Camera& eye, const Level
         return !cellRendersDoor(type) && cellBlocks(type);
     };
     if (cameraType >= 6) visit(cx, cy, 0, 0, 0, -1);
-    traceFan(eye, cameraType, level.env(eye.floor), visit);
+    traceFan(eye, cameraType, level.env(eye.floor), visit, halfAngle);
 
     // $13324 compares only the last discovered cell and the heap root.
     while (count) {
@@ -217,7 +217,7 @@ WakeCells traceWakeCells(const Camera& eye, const Level& level) {
     return cells;
 }
 
-void Geometry::traceWalls(const Camera& eye, const Level& level, int distance, int env) {
+void Geometry::traceWalls(const Camera& eye, const Level& level, int distance, int env, int halfAngle, bool doorFrames) {
     const int cx = int(eye.px), cy = int(eye.py);
     const int cameraType = level.cellType(eye.floor, cx, cy);
     int lastX = -1, lastY = -1;
@@ -230,8 +230,8 @@ void Geometry::traceWalls(const Camera& eye, const Level& level, int distance, i
             // A sliding panel at phase zero still has two texture halves.
             const auto& doors = doorMap();
             const auto it = doors.find(doorKey(eye.floor, x, y));
-            if (it == doors.end() || it->second < 1)
-                discoverDoor(eye, x, y, doorIsHoriz(type), it != doors.end());
+            if (doorFrames || it == doors.end() || it->second < 1)
+                discoverDoor(eye, x, y, doorIsHoriz(type), !doorFrames && it != doors.end());
             return false;
         }
         if (cellBlocks(type)) {
@@ -257,11 +257,11 @@ void Geometry::traceWalls(const Camera& eye, const Level& level, int distance, i
         visit(cx, cy, 0, 0, 0, -1);
     if (cameraType >= 2 && cameraType <= 5)
         wall(cx, cy, cameraType + 2, 0, 0, false);
-    traceFan(eye, cameraType, env, visit);
+    traceFan(eye, cameraType, env, visit, halfAngle);
 }
 
 namespace {
-struct Endpoint { int forward, lateral; };
+
 struct Span {
     int x1 = 0, x2 = 127, h1 = 0, h2 = 0, u1 = 0, u2 = 255;
     int count() const { return x2 - x1 + 1; }
@@ -279,8 +279,9 @@ bool divideWord(int numerator, int denominator, int& result) {
     return result >= -32768 && result <= 32767;
 }
 
-bool project(const Camera& eye, int x, int y, int side, Span& span, bool door = false,
-             int leaf = -1, int opening = 0) {
+}
+
+Segment cameraSegment(const Camera& eye, int x, int y, int side, bool door, int leaf, int opening) {
     static constexpr int corners[][4] = {
         {1, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 0}, {0, 1, 1, 1},
         {0, 0, 1, 1}, {1, 0, 0, 1}, {1, 1, 0, 0}, {0, 1, 1, 0}
@@ -305,7 +306,13 @@ bool project(const Camera& eye, int x, int y, int side, Span& span, bool door = 
         }
         return {rx * dx + ry * dy, ry * dx - rx * dy};
     };
-    const Endpoint a = point(0), b = point(2);
+    return {point(0), point(2)};
+}
+
+namespace {
+bool project(const Camera& eye, int x, int y, int side, Span& span, bool door = false,
+             int leaf = -1, int opening = 0) {
+    const auto [a,b] = cameraSegment(eye,x,y,side,door,leaf,opening);
     auto endpoint = [&](const Endpoint& p, int sign, int& screen, int& height, int& u) {
         if (p.forward + sign * p.lateral > 0) {
             if (!divideWord(p.lateral, p.forward >> 6, screen)) return false;

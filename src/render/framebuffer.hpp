@@ -14,10 +14,11 @@ inline int g_viewX = 0, g_viewY = 0, g_viewW = FBW, g_viewH = FBH;
 
 struct FB {
     std::vector<uint32_t> px;
-    FB() : px(static_cast<size_t>(FBW) * FBH, 0xFF000000u) {}
+    int width, height;
+    FB(int w = FBW, int h = FBH) : px(static_cast<size_t>(w) * h, 0xFF000000u), width(w), height(h) {}
     void clear(uint32_t c = 0xFF101014u) { std::fill(px.begin(), px.end(), c); }
     inline void put(int x, int y, uint32_t c) {
-        if (x >= 0 && x < FBW && y >= 0 && y < FBH) px[static_cast<size_t>(y) * FBW + x] = c;
+        if (x >= 0 && x < width && y >= 0 && y < height) px[static_cast<size_t>(y) * width + x] = c;
     }
     void rect(int x0, int y0, int w, int h, uint32_t c) {
         for (int y = y0; y < y0 + h; ++y)

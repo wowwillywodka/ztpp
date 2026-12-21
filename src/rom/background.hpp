@@ -16,7 +16,11 @@ struct Panorama {
     int w = 0, h = 0;                 // px (1024×128)
     std::vector<uint32_t> px;         // ARGB
     std::vector<uint8_t> indices;     // line 2, shared by both Rev A palettes
-    Palette nightPalette;
+    Palette palette, nightPalette;
+    // Indexed extensions used only in expanded views, starting at -1 and lowerStart.
+    std::vector<uint8_t> upperSky, lowerSky;
+    int lowerStart = 0;
+    uint32_t sampleExpanded(int x,int y,bool night=false) const;
     size_t mapAddress = 0x153106; // City animation reads the map and tiles immediately following it.
     bool valid() const { return w > 0 && !px.empty(); }
     // Сэмпл с гориз. заворотом (панорама циклична на 360°). Горячий — inline.

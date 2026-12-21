@@ -34,6 +34,8 @@
 
 #include "raycaster.hpp"
 #include "faithful.hpp"
+#include "game_view.hpp"
+#include "custom_view.hpp"
 #include "ui.hpp"          // экранное меню настроек (ESC) + шрифт + сохранение в файл
 #include "password.hpp"
 #include "select_screen.hpp"
@@ -108,11 +110,11 @@ static void renderFPStoFB(FB& fb, const GameData& gd, const Level& lvl, const Pa
 // с игрой и заполнения пространства HUD-ом. Раскладка/HUD — из дизасма (gamedata.hpp).
 static void renderReference(FB& fb, const GameData& gd, const Level& lvl, const Palette& wallPal,
                             Camera& cam, MetaCache& meta, std::vector<double>& zbuf, const Inventory& inv,
-                            bool initialScene = false, int remaining = -1) {
+                            bool initialScene = false, int remaining = -1, gameview::Output* expanded = nullptr) {
     // 1) 3D faithful в ИСТИННОМ нативном ZT 256×80 (focalH=128/focalV=64, неквадратный пиксель 2:1):
     //    128 геом-колонн × 2px, дизер пол/потолок 256 (2 нибла = 2 разных px), стены 256, высота 1:1.
     //    hstretch=1 — растяжки нет (×2 по гориз. уже встроена в нативные 256). Это и есть кадр игры 1:1.
-    static std::vector<uint32_t> view; view.assign((size_t)HUD_VW * HUD_VH, 0xFF000000u);
+    static std::vector<uint32_t> view; view.assign((size_t)HUD_VW * HUD_VH, expanded ? 0u : 0xFF000000u);
     double savedHs = faHStretch(); faHStretch() = 1.0;
     if (usesZtGameplay(gd.build)) meta.setFloorSign(cam.floor);
     int envMode = juneVisualEnv(lvl.env(cam.floor));
@@ -124,14 +126,22 @@ static void renderReference(FB& fb, const GameData& gd, const Level& lvl, const 
     // здесь (а не в render()), т.к. живой цикл зовёт renderReference напрямую, минуя render().
     { bool city = faSnipers() && activeBg() == &gd.bgCity && gd.bgCity.valid();
       int angRam = cam.angI >= 0 ? cam.angI : (((int)std::lround(camDirToAng512(cam)) + 128) & 0x1FF);
-      snip::buildFrame(city, angRam, (int)std::lround(cam.py * 256.0), cam.floor, (int)cam.cabin); }
+      snip::buildFrame(city,angRam,int(std::lround(cam.py*256.0)),cam.floor,int(cam.cabin),
+                       expanded ? expanded->scene.width : 0,expanded ? expanded->scene.height : 0,
+                       int(std::floor(2*cam.yawFraction+.5))); }
     // ⭐НАТИВ 128 КОЛОНОК (как ZT: 128 геом-колонн, каждая ×2px = 256 на экране). renderFaithful рендерит
     // стены/дизер/аффинный-texU в 128-широкий nat, затем УДВАИВАЕТ по X до 256 (scX=W/NW=2). Рендер в 256
     // колонок давал ВДВОЕ высокое разрешение → мелкую «шахматку» дизера и «волны» аффин-texU при повороте.
     int M = faIntRes(); if (M < 1) M = 1; if (M > 4) M = 4;
     SightMask sight{(40 - 2 * fireRecoil(inv.heldRenderFire)) * M};
     SightMask* mask = usesZtGameplay(gd.build) && inv.current == 10 ? &sight : nullptr;
-    if (M == 1) {                                                // ⭐ДЕФОЛТ: бит-точный путь (не трогаем)
+    if (expanded) {
+        expanded->drawWorld(cam, lvl, wallPal, meta, envMode, gameViewStyle());
+        zbuf.resize(HUD_VW);
+        for (int x = 0; x < HUD_VW; ++x)
+            zbuf[x] = expanded->depth[std::clamp(expanded->scene.width/2 +
+                int(std::lround((x-HUD_VW/2)*expanded->layout.fx/128)),0,expanded->scene.width-1)];
+    } else if (M == 1) {                                                // ⭐ДЕФОЛТ: бит-точный путь (не трогаем)
         renderFaithful([&](int x, int y, uint32_t c) { if (x >= 0 && x < HUD_VW && y >= 0 && y < HUD_VH) view[(size_t)y * HUD_VW + x] = c; },
                        HUD_VW, HUD_VH, lvl, wallPal, meta, cam, zbuf, envMode, HUD_VW / 2, HUD_VH, mask);
     } else {                                                     // ⭐ЭКСПЕРИМЕНТ: суперсэмплинг M× → downsample
@@ -159,7 +169,7 @@ static void renderReference(FB& fb, const GameData& gd, const Level& lvl, const 
     if ((int)gd.hud.size() == HUD_W * HUD_H) std::copy(gd.hud.begin(), gd.hud.end(), frame.begin());
     // ⭐ID-КАРТА БОЙЦА на кокпите (ROM 2acc при загрузке уровня: таблица 0x2CC8[$FF1030] → блиттер 1f72,
     //   nametable 0xC830 = ячейка (24,16) → (192,128), пал.линия 3 = 0x20D2; статический HUD там пуст)
-    { int fi = playerFighter();
+    if (!expanded) { int fi = playerFighter();
       if (fi >= 0 && fi < (int)gd.idCards.size() && !gd.idCards[fi].empty() && gd.idcW > 0)
           for (int y = 0; y < gd.idcH && 128 + y < HUD_H; ++y)
               for (int x = 0; x < gd.idcW && 192 + x < HUD_W; ++x) {
@@ -171,7 +181,7 @@ static void renderReference(FB& fb, const GameData& gd, const Level& lvl, const 
             frame[(size_t)(HUD_VY + y) * HUD_W + (HUD_VX + x)] = view[(size_t)y * HUD_VW + x];
 
     // ⭐РИКОШЕТЫ СНАЙПЕРА (26da, VDP pri=1) — поверх 3D-вида НА frame (натив 320×224, 1:1), под оружием.
-    snip::drawHi([&](int x, int y, uint32_t c) { if (x >= 0 && x < HUD_W && y >= 0 && y < HUD_H) frame[(size_t)y * HUD_W + x] = c; },
+    if (!expanded) snip::drawHi([&](int x, int y, uint32_t c) { if (x >= 0 && x < HUD_W && y >= 0 && y < HUD_H) frame[(size_t)y * HUD_W + x] = c; },
                  HUD_VX, HUD_VY, HUD_VW, HUD_VH);
 
     // (радар рисуем НИЖЕ — прямо на fb в полном разрешении, чтобы значки/cell ID были мельче и чётче,
@@ -185,7 +195,11 @@ static void renderReference(FB& fb, const GameData& gd, const Level& lvl, const 
         };
         auto drawSight = [&] {
             if (inv.current == 10 && sight.background != 3)
-                drawLaserSight(putHeld, HUD_VX, HUD_VY, HUD_VW, HUD_VH, gd, inv, laserWallScale(cam, lvl, zbuf), cam.bob);
+                drawLaserSight([&](int x, int y, uint32_t c) {
+                    if (expanded) expanded->scene.rect(expanded->scene.width/2 + int((x-HUD_VX-HUD_VW/2)*expanded->layout.fx/128),
+                                                       expanded->scene.height/2 + int((y-HUD_VY-HUD_VH/2)*expanded->layout.fy/64), 2, 2, c);
+                    else putHeld(x,y,c);
+                }, HUD_VX, HUD_VY, HUD_VW, HUD_VH, gd, inv, laserWallScale(cam, lvl, zbuf), cam.bob);
         };
         if (usesZtGameplay(gd.build)) drawSight();
         drawHeldNative(putHeld, HUD_VX, HUD_VY, HUD_VW, HUD_VH, gd, inv, cam.bob);
@@ -217,8 +231,9 @@ static void renderReference(FB& fb, const GameData& gd, const Level& lvl, const 
     // 2f) ⭐ВСПЫШКА УРОНА/СМЕРТИ (ROM VBlank 0xB12): $FF1072 → CRAM-слот 63 (линия 3 цвет 15) = ЧЁРНЫЙ ФОН
     // КОКПИТА. В порту вся line3 рисует чёрный как 0xFF000000 (слот 63) → перекрашиваем ЧЁРНЫЕ пиксели ВНЕ
     // 3D-окна (фон панелей, плашки цифр, ЖК-панель, ID-карта — в ROM всё это line3/15). Сцена не трогается.
+    const uint32_t fc = cramToArgb(uint16_t(player().flashCram));
+    if (expanded) expanded->cockpitFlash = fc;
     if (player().flashCram > 0) {
-        uint32_t fc = cramToArgb((uint16_t)(player().flashCram & 0x0EEE));
         for (int y = 0; y < HUD_H; ++y) {
             bool inVyRow = (y >= HUD_VY && y < HUD_VY + HUD_VH);
             for (int x = 0; x < HUD_W; ++x) {
@@ -254,7 +269,7 @@ static void renderReference(FB& fb, const GameData& gd, const Level& lvl, const 
 static void render(FB& fb, const GameData& gd,
                    int ep, int floor, int mode, bool grid,
                    Camera& cam, MetaCache& meta, std::vector<double>& zbuf, bool faithful, bool reference,
-                   const Inventory& inv) {
+                   const Inventory& inv, gameview::Output* expanded = nullptr) {
     // регион игры в fb для презентации (reference кладёт 320×224 ×2 = 640×448 по центру; иначе весь fb).
     // Презентуем именно его (без запечённых чёрных полос) → 4:3 заполняет окно по высоте.
     if (mode == 3 && reference) {
@@ -270,13 +285,14 @@ static void render(FB& fb, const GameData& gd,
     Palette scenePal = nvActive() ? gd.nvPal : gd.wallPal;
     // (снайпер-оверлей строится/рисуется ВНУТРИ renderReference/renderFPStoFB — живой цикл зовёт их напрямую)
     Camera view = rcWalkingView(cam);
-    if      (mode == 3 && reference) renderReference(fb, gd, gd.levels[ep], scenePal, view, meta, zbuf, inv);
+    if      (mode == 3 && reference) renderReference(fb, gd, gd.levels[ep], scenePal, view, meta, zbuf, inv, false, -1, expanded);
     else if (mode == 3) renderFPStoFB(fb, gd, gd.levels[ep], scenePal, view, meta, zbuf, faithful, inv);
     else if (mode == 2) renderAtlas(fb, gd.wall, gd.wallPal);
     else                renderMap(fb, gd.levels[ep], gd.wallPal, gd.wall, floor, mode, grid);
 }
 
 static bool writePPM(const FB& fb, const std::string& path) {
+    const int FBW = fb.width, FBH = fb.height;
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
     std::fprintf(f, "P6\n%d %d\n255\n", FBW, FBH);
@@ -377,22 +393,23 @@ static SDL_Rect fitRect(int winW, int winH, double contentAR) {
 // Stretch starts at CRT proportions and follows subsequent manual resizes.
 static SDL_Point presentationRatio(int viewW, int viewH) {
     switch (presentAspect()) {
-        case 1: return {viewW, viewH};  // square pixels
-        case 3: return {8, 5};          // 16:10
+        case AspectSquare: return {viewW, viewH};
+        case Aspect16x10: return {8, 5};
+        case Aspect16x9: return {16, 9};
         default: return {4, 3};
     }
 }
 
-static SDL_Point initialWindowSize() {
+static SDL_Point fittedWindowSize(int display=0, int preferredWidth=1000) {
     SDL_Rect desktop{};
-    if (SDL_GetDisplayUsableBounds(0, &desktop) != 0)
+    if (SDL_GetDisplayUsableBounds(display, &desktop) != 0)
         desktop = {0, 0, 1040, 800};
     auto ratio = presentationRatio(HUD_W, HUD_H);
     const int divisor = std::gcd(ratio.x, ratio.y);
     ratio.x /= divisor;
     ratio.y /= divisor;
     // Leave room for window borders. Exact multiples avoid one-pixel bars.
-    const int scale = std::max(1, std::min({1000 / ratio.x, (desktop.w - 80) / ratio.x,
+    const int scale = std::max(1, std::min({(preferredWidth + ratio.x/2) / ratio.x, (desktop.w - 80) / ratio.x,
                                            (desktop.h - 80) / ratio.y}));
     return {ratio.x * scale, ratio.y * scale};
 }
@@ -401,7 +418,7 @@ static void presentRects(int winW, int winH, bool menuOpen, SDL_Rect& src, SDL_R
     if (menuOpen) { src = SDL_Rect{0, 0, FBW, FBH}; dst = fitRect(winW, winH, (double)FBW / FBH); return; }
     src = SDL_Rect{g_viewX, g_viewY, g_viewW, g_viewH};
     const auto ratio = presentationRatio(src.w, src.h);
-    dst = presentAspect() == 2 ? SDL_Rect{0, 0, winW, winH}
+    dst = presentAspect() == AspectStretch ? SDL_Rect{0, 0, winW, winH}
                                : fitRect(winW, winH, double(ratio.x) / ratio.y);
 }
 inline void applyFullscreen(SDL_Window* w) {
@@ -417,6 +434,10 @@ int main(int argc, char** argv) {
             "  --fighter N       начать сразу за бойца N (0..4), пропуск заставок и выбора\n"
             "                    0=Ishii 1=Haile 2=Wolf 3=Ramos 4=Gjoerup (со своим стартовым инвентарём)\n"
             "  --level-hack      принять риск запуска нового хака уровней ZT Rev A (после пути к ROM)\n"
+            "  --game-view classic|realgecko|customizable  вид игры (для --dump размер окна задаёт --view-size WxH)\n"
+            "  --view-profile FILE  Load a custom view profile (INI)\n"
+            "  --shading realgecko|original|smooth|distance|off  затенение в полноэкранном виде\n"
+            "  --gradient smooth|dither|extended|flat  фон в полноэкранном виде\n"
             "  --mega-scaling 0|1  Mega Scaling для спрайтов мира (в том числе для --dump)\n"
             "  --skip-intro      пропустить заставки старта (сразу экран выбора бойца)\n"
             "  --ep N            эпизод (1..)\n"
@@ -543,6 +564,20 @@ int main(int argc, char** argv) {
     bool grid = true;
 
     FB fb;
+    gameview::Output wideFrame;
+    const char* viewProfile = argStr(argc,argv,"--view-profile");
+    const char* viewOption = viewProfile ? "customizable" : argStr(argc, argv, "--game-view");
+    const char* shadingOption = argStr(argc, argv, "--shading");
+    const char* gradientOption = argStr(argc, argv, "--gradient");
+    if ((shadingOption && !selectShading(shadingOption)) ||
+        (gradientOption && !selectGradient(gradientOption))) {
+        std::fprintf(stderr, "Unknown shading or gradient mode. See --help.\n");
+        return 2;
+    }
+    if (viewOption && !selectGameView(viewOption)) {
+        std::fprintf(stderr, "Unknown game view '%s'\n", viewOption);
+        return 2;
+    }
     Camera cam;  cam.floor = floor;
     MetaCache meta; meta.wall = &gd.wall; meta.obj = &gd.obj; meta.shadeRampData = gd.shadeRamps.data();
     meta.fcTemplateData = gd.fcTemplates.data();   // слой пол/потолок (ROM-шаблоны по env)
@@ -1086,7 +1121,22 @@ int main(int argc, char** argv) {
         if (const char* px = argStr(argc, argv, "--postpx")) cam.px = std::atof(px);
         if (const char* py = argStr(argc, argv, "--postpy")) cam.py = std::atof(py);
         if (const char* di = argStr(argc, argv, "--dumpidx")) faDumpIdxPath() = di;  // почисленный дамп нат-индексов стен
-        render(fb, gd, ep, floor, mode, grid, cam, meta, zbuf, faithful, reference, inv);
+        if (viewProfile && !custom::importProfile(viewProfile)) {
+            std::fprintf(stderr,"Cannot read custom view profile: %s\n",viewProfile);
+            return 2;
+        }
+        bool wideDump = mode == 3 && reference && usesZtGameplay(gd.build) && gameView() != GameView::Classic;
+        for (auto flag : {"--selscreen","--brief","--segadump","--titledump","--gameover","--dayone",
+                          "--juneoptions","--bootdump","--pause","--menu","--pwdump"})
+            if (argStr(argc, argv, flag)) wideDump = false;
+        if (wideDump) {
+            int w = 1280, h = 720;
+            if (auto size = argStr(argc, argv, "--view-size")) {
+                if (std::sscanf(size, "%dx%d", &w, &h) != 2 || w < 1 || h < 1) return 2;
+            }
+            wideFrame.resize(gameview::layoutFor(gameView(), w, h));
+        }
+        render(fb, gd, ep, floor, mode, grid, cam, meta, zbuf, faithful, reference, inv, wideDump ? &wideFrame : nullptr);
         if (const char* ss = argStr(argc, argv, "--selscreen")) {  // отладка: дамп экрана выбора «N[:dead[:slideT[:dir]]]»
             SelectState dss; dss.cursor = std::atoi(ss); const char* d = std::strchr(ss, ':');
             if (d && std::atoi(d + 1)) dss.dead[dss.cursor] = true;   // ":1" → DECEASED
@@ -1164,8 +1214,8 @@ int main(int argc, char** argv) {
             }
             drawPauseMap(fb, gd, ep, floor, cam, &pls, &inv);
         }
+        HudMessages dmsg;
         if (const char* tm = argStr(argc, argv, "--testmsg")) {   // отладка: HUD-сообщение в дампе
-            HudMessages dmsg;
             dmsg.translation = translated;
             if (!std::strcmp(tm, "health-low")) dmsg.push(ztmsg::HEALTH_LOW);
             else if (!std::strcmp(tm, "health-critical")) dmsg.push(ztmsg::HEALTH_CRITICAL);
@@ -1177,19 +1227,22 @@ int main(int argc, char** argv) {
             }
             if (dmsg.queue.empty()) dmsg.push(ztmsg::FLOOR_SECURED);
             dmsg.showFrames = 999; dmsg.update();
-            if (reference) { const int msc = (HUD_W * 2) / HUD_W;             // как игровой цикл: ЖК-панель кокпита
+            if (reference && !wideDump) { const int msc = (HUD_W * 2) / HUD_W;             // как игровой цикл: ЖК-панель кокпита
                              const int vx0 = (FBW - HUD_W * 2) / 2, vy0 = (FBH - HUD_H * 2) / 2;
                              dmsg.draw(fb, vx0 + 16*msc, vy0 + 160*msc, msc, gd.hudIconPal.c[7], &gd.font); }
-            else dmsg.draw(fb, 14, FBH - 188, 2, gd.hudIconPal.c[7], &gd.font);
+            else if (!wideDump) dmsg.draw(fb, 14, FBH - 188, 2, gd.hudIconPal.c[7], &gd.font);
         }
         if (argStr(argc, argv, "--menu")) { // отладка: наложить меню настроек (значение = номер страницы 0..NPAGE-1)
             initKeyBinds();                 // биндинги/имена (в --dump путь до обычной инициализации не доходит)
             int mp = std::atoi(argStr(argc, argv, "--menu"));   // -1=корень; 0..4=OPTIONS стр.; 10+N=DEBUG стр.N
             if (mp < 0)       { menuMode() = 0; mp = 0; }
             else if (mp >= 10){ menuMode() = 2; mp -= 10; if (mp >= menu::NPAGE_DBG) mp = 0; }
-            else              { menuMode() = 1; if (mp >= menu::NPAGE_OPT) mp = 0; }
-            menuPreGame() = (menuMode() == 1);   // дамп: показать ENTER PASSWORD на OPTIONS-страницах
-            if (menuMode() == 1 && mp == menu::PAD_PAGE) {
+            else              { menuMode() = 1; if (mp > menu::CUSTOM_PAGE) mp = 0; }
+            menuPreGame() = (menuMode() == 1);   // дамп опций с титульного экрана
+            if (menuMode() == 1 && mp == menu::CUSTOM_PAGE) {
+                menu::editor::page(argInt(argc,argv,"--section",0)%int(std::size(custom::pages)));
+                menu::editor::draw(fb,"");
+            } else if (menuMode() == 1 && mp == menu::PAD_PAGE) {
                 pad::Gamepad gp;
                 gp.settings.load(dataRoot() + "/ztpp_gamepad.ini");
                 pad::Menu(gp).draw(fb, 0);
@@ -1207,7 +1260,11 @@ int main(int argc, char** argv) {
             }
             pwscr::render(fb, gd.selFont);
         }
-        if (!writePPM(fb, dump)) { std::fprintf(stderr, "Не удалось записать %s\n", dump); return 1; }
+        if (wideDump) {
+            wideFrame.compose(fb,(FBW-HUD_W*2)/2,(FBH-HUD_H*2)/2);
+            dmsg.drawExpanded(wideFrame.frame,wideFrame.layout,gd.font,gd.hudIconPal.c[7]);
+        }
+        if (!writePPM(wideDump ? wideFrame.frame : fb, dump)) { std::fprintf(stderr, "Не удалось записать %s\n", dump); return 1; }
         std::printf("Записано %s (эп %d, этаж %d, режим %d)\n", dump, ep + 1, cam.floor, mode);
         return 0;
     }
@@ -1238,13 +1295,20 @@ int main(int argc, char** argv) {
           soundOn() = true;
       }
       launcherAudio.apply(romId);
+      if (viewProfile && !custom::importProfile(viewProfile)) {
+          std::fprintf(stderr,"Cannot read custom view profile: %s\n",viewProfile);
+          return 2;
+      }
+      if (viewOption) selectGameView(viewOption);
+      if (shadingOption) selectShading(shadingOption);
+      if (gradientOption) selectGradient(gradientOption);
       megaScaling() = argInt(argc, argv, scalingFlag, megaScaling()) != 0;
       if (!loaded) {
           saveSettings(CFG_PATH, moveSpd, turnSpd, faHStretch(), frameLimit, enemySpeedScale(),
                        faithful, noclip, reference, enemiesOn, gameMapMode());
       }
     }
-    const auto size = initialWindowSize();
+    const auto size = fittedWindowSize();
     char wtitle[64]; std::snprintf(wtitle, sizeof wtitle, "ztpp v%s — Zero Tolerance", ztppVersion());
     SDL_Window* win = SDL_CreateWindow(wtitle,
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, size.x, size.y, SDL_WINDOW_RESIZABLE);
@@ -1660,7 +1724,11 @@ int main(int argc, char** argv) {
         con::registerCmd("freeze", "freeze - toggle enemy freeze", [&](const std::vector<std::string>&){ enemiesFrozen()=!enemiesFrozen(); con::log(std::string("freeze ")+(enemiesFrozen()?"ON":"OFF")); });
         con::registerCmd("pause",  "pause - toggle photo/pause mode (freeze simulation for a clean screenshot)", [&](const std::vector<std::string>&){ paused=!paused; con::log(std::string("pause ")+(paused?"ON":"OFF")); });
         con::registerCmd("save", "save [slot 0-5] - save game (0=quick)", [&,saveGameSlot](const std::vector<std::string>& a){ int sl = a.empty()?0:std::atoi(a[0].c_str()); con::log(saveGameSlot(sl) ? "saved slot "+std::to_string(sl) : "save failed"); });
-        con::registerCmd("load", "load [slot 0-5] - load game (0=quick)", [&,loadGameSlot](const std::vector<std::string>& a){ int sl = a.empty()?0:std::atoi(a[0].c_str()); con::log(loadGameSlot(sl) ? "loaded slot "+std::to_string(sl) : "load failed"); });
+        con::registerCmd("load", "load [slot 0-5] - load game (0=quick)", [&,loadGameSlot](const std::vector<std::string>& a) {
+            const int sl=a.empty()?0:std::atoi(a[0].c_str());
+            const bool loaded=loadGameSlot(sl);
+            con::log(loaded ? "loaded slot "+std::to_string(sl) : "load failed");
+        });
         con::registerCmd("password", "password [code] - show current password / apply a 9-char password (ROM 58720/58a74)", [&,applyPassword,buildPassword](const std::vector<std::string>& a){
             if (a.empty()) { con::log("PASSWORD: " + buildPassword()); return; }
             ztpass::PwState st;
@@ -1733,8 +1801,24 @@ int main(int argc, char** argv) {
         con::registerCmd("striptexel", "striptexel <on|off> - sample 2 adjacent texels per 2px column via full CLUT like ROM scaler (full horiz resolution); off=1 texel duplicated (blurrier)", [&](const std::vector<std::string>& a){ if(!a.empty()) faStripTexel()=(a[0]!="off"&&a[0]!="0"); con::log(std::string("striptexel ")+(faStripTexel()?"ON (2-texel strip)":"OFF (1 texel)")); });
         con::registerCmd("edgeclamp", "edgeclamp <on|off> - clamp wall face screenX to viewport & compress texture at edges like ROM ccb6 (less texture swim on near grazing walls); off=clip texU (swims)", [&](const std::vector<std::string>& a){ if(!a.empty()) faEdgeClamp()=(a[0]!="off"&&a[0]!="0"); con::log(std::string("edgeclamp ")+(faEdgeClamp()?"ON (ROM compress)":"OFF (clip/swim)")); });
         con::registerCmd("wallband0", "wallband0 <on|off> - walls always use CLUT band 0 like ROM (no per-distance dither; ROM has only 2 CLUT scalers, both band 0); off=distance bands (more dither far)", [&](const std::vector<std::string>& a){ if(!a.empty()) faWallBand0()=(a[0]!="off"&&a[0]!="0"); con::log(std::string("wallband0 ")+(faWallBand0()?"ON (band0, less dither)":"OFF (distance bands)")); });
-        con::registerCmd("floor",  "floor <n> - teleport to floor", [&](const std::vector<std::string>& a){ if(a.empty()){con::log("floor="+std::to_string(floor));return;} setFloor(std::atoi(a[0].c_str())); con::log("floor="+std::to_string(floor)); });
-        con::registerCmd("ep",     "ep <n> - change episode (1..)", [&](const std::vector<std::string>& a){ if(a.empty())return; setEp(std::atoi(a[0].c_str())-1); con::log("episode="+std::to_string(ep+1)); });
+        con::registerCmd("floor", "floor <n> - teleport to floor", [&](const std::vector<std::string>& a) {
+            if (!a.empty()) {
+                const int next=std::atoi(a[0].c_str());
+                if (next>=0 && next<gd.levels[ep].floors) {
+                    setFloor(next);
+                }
+            }
+            con::log("floor="+std::to_string(floor));
+        });
+        con::registerCmd("ep", "ep <n> - change episode (1..)", [&](const std::vector<std::string>& a) {
+            if (a.empty()) return;
+            const int next=std::atoi(a[0].c_str())-1;
+            if (next>=0 && next<gd.episodes()) {
+                if (floor>=gd.levels[next].floors) floor=0;
+                setEp(next);
+            }
+            con::log("episode="+std::to_string(ep+1));
+        });
         con::registerCmd("tp",     "tp <x> <y> - teleport to cell", [&](const std::vector<std::string>& a){ if(a.size()<2){con::log("usage: tp x y");return;} cam.px=std::atof(a[0].c_str())+0.5; cam.py=std::atof(a[1].c_str())+0.5; con::log("tp"); });
         con::registerCmd("pos",    "pos - print player position", [&](const std::vector<std::string>&){ char b[96]; std::snprintf(b,sizeof(b),"ep%d floor%d  px=%.2f py=%.2f", ep+1, floor, cam.px, cam.py); con::log(b); });
         con::registerCmd("fighter","fighter <0-4> - select U-RON member (weapon perks)", [&](const std::vector<std::string>& a){ if(a.empty()){con::log("fighter="+std::to_string(playerFighter()));return;} int v=std::atoi(a[0].c_str()); if(v>=0&&v<=4){playerFighter()=v; con::log("fighter="+std::to_string(v));} else con::log("range 0..4"); });
@@ -1894,6 +1978,28 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto editorOpen = [&] { return menu && menuMode()==1 && menuPage==menu::CUSTOM_PAGE; };
+    auto menuRects = [&](int ww,int wh,SDL_Rect& src, SDL_Rect& dst) {
+        presentRects(ww,wh,false,src,dst);
+        if (editorOpen()) {
+            // Keep the aim point unobstructed, and use identical coordinates for hit tests.
+            if (presentAspect()!=Aspect16x9) dst.x=0;
+            dst.w=std::min(dst.w,ww*8/9);
+        }
+    };
+    auto backFromMenu = [&]() {
+        // The title opens Options directly. Keep its current page and cursor
+        // when backing out of the slot list. Pause submenus go to the root.
+        if (bootPhase >= 0 && menuMode() == 4) {
+            menuMode() = 1;
+        } else {
+            if (bootPhase >= 0) menu = false;
+            menuMode() = 0;
+        }
+        menuStatus[0] = 0;
+        rebindAction() = -1;
+        dirty = true;
+    };
     auto applyMenu = [&](MenuAction mact, double frac) {
         dirty = true;
         if (mact == MA_NONE) return;
@@ -1948,6 +2054,10 @@ int main(int argc, char** argv) {
             case MA_SB_DEC: simBaseFps() = clampd(simBaseFps() - 1.0, 10.0, 60.0); break;
             case MA_SB_INC: simBaseFps() = clampd(simBaseFps() + 1.0, 10.0, 60.0); break;
             case MA_SB_BAR: simBaseFps() = clampd(10.0 + frac * 50.0, 10.0, 60.0); break;
+            case MA_CUSTOM:
+                menu = true; menuMode() = 1; menuPage = menu::CUSTOM_PAGE; menu::editor::open(); break;
+            case MA_CUSTOM_BACK:
+                menuPage = 0; menu::resetCursor(); break;
             case MA_PREV_PAGE: case MA_PAGE: {
                 const int count = menuMode() == 2 ? menu::NPAGE_DBG : menu::NPAGE_OPT;
                 menuPage = (menuPage + (mact == MA_PAGE ? 1 : -1) + count) % count;
@@ -1966,8 +2076,21 @@ int main(int argc, char** argv) {
             case MA_MAPIDS: mapShowIds() = !mapShowIds(); dirty = true; break;  // cell ID на карте
             case MA_PAUSEFULLMAP: pauseFullMap() = !pauseFullMap(); dirty = true; break;  // TAB: меню паузы ↔ full map
             case MA_BZT_REVEALMAP: bztRevealAllMaps() = !bztRevealAllMaps(); dirty = true; break;
-            case MA_PREV_ASPECT: presentAspect() = (presentAspect() + 3) % 4; break;
-            case MA_ASPECT: presentAspect() = (presentAspect() + 1) % 4; break;
+            case MA_PREV_VIEW: cycleGameView(-1); break;
+            case MA_VIEW: cycleGameView(1); break;
+            case MA_PREV_SHADING: case MA_SHADING: cycleShading(mact == MA_SHADING ? 1 : -1); break;
+            case MA_PREV_GRADIENT: case MA_GRADIENT: cycleGradient(mact == MA_GRADIENT ? 1 : -1); break;
+            case MA_PREV_ASPECT: case MA_ASPECT: {
+                cycleAspect(mact==MA_ASPECT ? 1 : -1);
+                if (presentAspect()!=AspectStretch &&
+                    !(SDL_GetWindowFlags(win) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED))) {
+                    int width;
+                    SDL_GetWindowSize(win,&width,nullptr);
+                    const auto next=fittedWindowSize(SDL_GetWindowDisplayIndex(win),width);
+                    SDL_SetWindowSize(win,next.x,next.y);
+                }
+                break;
+            }
             case MA_FILTER: presentLinear() = !presentLinear(); break;                // nearest/linear
             case MA_MEGA_SCALING: megaScaling() = !megaScaling(); break;
             case MA_ENEMY_COUNT: hudCurrentFloor() = !hudCurrentFloor(); break;
@@ -1986,13 +2109,31 @@ int main(int argc, char** argv) {
             case MA_QUIT: case MA_RESUME: case MA_OPTIONS: case MA_DEBUG:    // ⭐корневые пункты → общий doRoot
             case MA_SAVEGAME: case MA_LOADGAME: case MA_NEWGAME: case MA_PASSWORD: case MA_ABOUT:
                 doRoot(mact); break;
-            case MA_BACK:    if (bootPhase >= 0) menu = false; menuMode() = 0; menuStatus[0] = 0; rebindAction() = -1; dirty = true; break;   // с титула — закрыть целиком
+            case MA_BACK: backFromMenu(); break;
             default:
                 if (mact >= MA_SLOT && mact < MA_SLOT + 6) {
                     int sl = mact - MA_SLOT;
                     if (menuMode() == 3) std::snprintf(menuStatus, sizeof menuStatus, saveGameSlot(sl) ? uiLang::tr("Saved to slot %d") : uiLang::tr("SAVE FAILED (slot %d)"), sl);
-                    else if (menuMode() == 4) { if (loadGameSlot(sl)) { menu = false; menuMode() = 0; }
-                                                else std::snprintf(menuStatus, sizeof menuStatus, uiLang::tr("Slot %d: no save"), sl); }
+                    else if (menuMode() == 4) {
+                        if (!loadGameSlot(sl)) {
+                            std::snprintf(menuStatus, sizeof menuStatus, uiLang::tr("Slot %d: no save"), sl);
+                            break;
+                        }
+                        if (bootPhase >= 0) {
+                            // endBoot() would replace the restored squad with a new game.
+                            bootPhase = -1;
+                            bootThenBrief = titleMenuOn = menuPreGame() = false;
+                            startPwPending = selPending = selectActive = gameOver = false;
+                            briefThenSelect = false;
+                            briefQueue.clear();
+                            briefState.idx = pendingEpisode = -1;
+                            gameMusicWant = -1;
+                            gameLiftMusic = false;
+                            mouseTurn = 0;
+                        }
+                        menu = false;
+                        menuMode() = 0;
+                    }
                     dirty = true;
                 }
                 break;
@@ -2060,12 +2201,32 @@ int main(int argc, char** argv) {
     WeaponWheel weaponWheel;
     Uint32 lastSimMs = SDL_GetTicks();
     double tickCredit = 0.0;  // 1000 units per simulation tick (elapsed milliseconds × Hz)
+    SDL_Texture* wideTexture = nullptr;
+    SDL_Rect wideTarget{};
+    auto prepareGameView = [&]() -> gameview::Output* {
+        if (!reference || !usesZtGameplay(gd.build) || gameView() == GameView::Classic) return nullptr;
+        int w, h;
+        if (SDL_GetRendererOutputSize(ren, &w, &h) || w <= 0 || h <= 0) return nullptr;
+        // Keep the requested widescreen projection even on a taller desktop.
+        // Older profiles retain the automatic field of view for expanded gameplay.
+        wideTarget = presentAspect()==Aspect16x9 ? fitRect(w,h,16./9.) : SDL_Rect{0,0,w,h};
+        auto plan = gameview::layoutFor(gameView(), wideTarget.w, wideTarget.h);
+        if (!wideTexture || plan.width != wideFrame.frame.width || plan.height != wideFrame.frame.height) {
+            if (wideTexture) SDL_DestroyTexture(wideTexture);
+            wideTexture = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+                                            plan.width, plan.height);
+            if (!wideTexture) return nullptr;
+        }
+        wideFrame.resize(plan);
+        return &wideFrame;
+    };
     while (running) {
+        gameview::Output* expanded = nullptr;
         Uint32 frameStart = SDL_GetTicks();
         const uint64_t videoFrame = uint64_t(frameStart) * 60 / 1000;
         bool mapUp = false, mapDown = false;
         snd::pumpMusic();
-        menuPreGame() = (bootPhase >= 0);   // ⭐OPTIONS с титула (до геймплея) → пункт ENTER PASSWORD виден/кликабелен
+        menuPreGame() = (bootPhase >= 0);   // Опции с титула включают ввод пароля и загрузку игры
         SDL_Event e;
         while (controls.poll(e, inputScreen(), frameStart)) {
             if (controls.pad.disconnected && gameplayActive()) controls.action = pad::Pause;
@@ -2263,6 +2424,31 @@ int main(int argc, char** argv) {
                     else con::onKey(key, (SDL_GetModState() & KMOD_SHIFT) != 0);
                     continue;
                 }
+                if (editorOpen()) {
+                    if (key==SDL_SCANCODE_ESCAPE || key==SDL_SCANCODE_F6) {
+                        if (!e.key.repeat) {
+                            applyMenu(MA_CUSTOM_BACK,0);
+                            if (key==SDL_SCANCODE_F6 && bootPhase<0) { menu=false; menuMode()=0; }
+                        }
+                    } else if (key==SDL_SCANCODE_TAB) menu::editor::page(e.key.keysym.mod & KMOD_SHIFT ? -1 : 1);
+                    else if (key==SDL_SCANCODE_UP || key==SDL_SCANCODE_DOWN)
+                        menu::editor::move(key==SDL_SCANCODE_UP ? -1 : 1);
+                    else if (key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_RIGHT)
+                        applyMenu(menu::editor::change(key==SDL_SCANCODE_LEFT ? -1 : 1,e.key.keysym.mod & KMOD_SHIFT ? 10 : 1),0);
+                    else if (!e.key.repeat && (key==SDL_SCANCODE_RETURN || key==SDL_SCANCODE_SPACE || key==SDL_SCANCODE_KP_ENTER))
+                        applyMenu(menu::editor::change(0),0);
+                    else if (key==SDL_SCANCODE_F11 && !e.key.repeat) {
+                        presentFullscreen()=!presentFullscreen(); applyFullscreen(win);
+                    }
+                    dirty=true;
+                    continue;
+                }
+                if (key==SDL_SCANCODE_F6 && !e.key.repeat && usesZtGameplay(gd.build) &&
+                    (gameplayActive() || (menu && rebindAction()<0)) && mode==3) {
+                    gameView()=GameView::Customizable;
+                    applyMenu(MA_CUSTOM,0);
+                    continue;
+                }
                 if (padPage()) {
                     if (gamepadMenu.capturing()) controls.cancel();
                     const auto cmd = gamepadMenu.key(key, controls.control, e.key.repeat,
@@ -2281,10 +2467,7 @@ int main(int argc, char** argv) {
                 if (key == SDL_SCANCODE_ESCAPE) {            // ESC — Sound Test закрыть / подменю → корень / меню вкл-выкл
                     mapOpen = false;
                     if (sndtest::open()) { sndtest::close(); dirty = true; }
-                    else if (menu && menuMode() != 0) {
-                        if (bootPhase >= 0) { menu = false; menuMode() = 0; }   // с титула — закрыть меню целиком
-                        else menuMode() = 0;
-                        menuStatus[0] = 0; rebindAction() = -1; dirty = true; }
+                    else if (menu && menuMode() != 0) backFromMenu();
                     else { menu = !menu; menuMode() = 0; menuPage = 0; menuStatus[0] = 0; rebindAction() = -1; dirty = true; }
                 } else if (key == SDL_SCANCODE_F2) {         // F2 — Sound Test меню (сверка звуков на слух)
                     if (sndtest::open()) sndtest::close();
@@ -2352,7 +2535,7 @@ int main(int argc, char** argv) {
             else if (e.type == SDL_MOUSEMOTION) {            // ПОВОРОТ МЫШЬЮ (только в шутере; БЕЗ инерции — применяется прямо)
                 if ((bootPhase == 4 || bootPhase == 5) && titleMenuOn && !menu && !juneOptions) { // ховер мыши по START/OPTIONS на титуле
                     int ww = FBW, wh = FBH; SDL_GetWindowSize(win, &ww, &wh);
-                    SDL_Rect src, dst; presentRects(ww, wh, false, src, dst);
+                    SDL_Rect src, dst; presentRects(ww,wh,false,src,dst);
                     int mx = (dst.w > 0) ? (e.motion.x - dst.x) * src.w / dst.w + src.x : 0;
                     int my = (dst.h > 0) ? (e.motion.y - dst.y) * src.h / dst.h + src.y : 0;
                     const bool juneTitle = bootPhase == 5;
@@ -2378,10 +2561,11 @@ int main(int argc, char** argv) {
                 }
                 else if (menu && rebindAction() < 0) {
                     int ww = FBW, wh = FBH; SDL_GetWindowSize(win, &ww, &wh);
-                    SDL_Rect src, dst; presentRects(ww, wh, false, src, dst);
+                    SDL_Rect src, dst; menuRects(ww,wh,src,dst);
                     int mx = (dst.w > 0) ? (e.motion.x - dst.x) * src.w / dst.w + src.x : 0;
                     int my = (dst.h > 0) ? (e.motion.y - dst.y) * src.h / dst.h + src.y : 0;
-                    if (padPage()) gamepadMenu.mouse(mx, my, false, frameStart);
+                    if (editorOpen()) menu::editor::mouse(mx,my,false);
+                    else if (padPage()) gamepadMenu.mouse(mx, my, false, frameStart);
                     else if (menu::hover(mx, my, menuPage, gd.build == Build::BZT_June)) dirty = true;
                 }
                 else if (gameplayActive())
@@ -2434,11 +2618,11 @@ int main(int argc, char** argv) {
             }
             else if (e.type == SDL_MOUSEBUTTONDOWN && menu && e.button.button == SDL_BUTTON_LEFT) {
                 int ww = FBW, wh = FBH; SDL_GetWindowSize(win, &ww, &wh);
-                SDL_Rect src, dst; presentRects(ww, wh, false, src, dst);  // ⭐мышь мапится тем же единым регионом
+                SDL_Rect src, dst; menuRects(ww,wh,src,dst);
                 int mx = (dst.w > 0) ? (e.button.x - dst.x) * src.w / dst.w + src.x : 0;   // окно → координаты FB
                 int my = (dst.h > 0) ? (e.button.y - dst.y) * src.h / dst.h + src.y : 0;
                 double frac = 0;
-                MenuAction mact = padPage() ? gamepadMenu.mouse(mx, my, true, frameStart)
+                MenuAction mact = editorOpen() ? menu::editor::mouse(mx,my,true) : padPage() ? gamepadMenu.mouse(mx, my, true, frameStart)
                                             : menuHit(mx, my, menuPage, gd.build == Build::BZT_June, frac);
                 applyMenu(mact, frac);
             }
@@ -2819,12 +3003,14 @@ int main(int argc, char** argv) {
             if (frame < 0) fb.clear(0xff000000u);
             else {
                 const Palette& pal = nvActive() ? gd.nvPal : gd.wallPal;
+                expanded = prepareGameView();
                 if (reference) renderReference(fb, gd, gd.levels[ep], pal, cam, meta, zbuf, inv, true,
-                    usesZtGameplay(gd.build) ? ztHudEnemyCount(gd.levels[ep], cam.floor, visitedFloors, enemiesOn) : -1);
+                    usesZtGameplay(gd.build) ? ztHudEnemyCount(gd.levels[ep], cam.floor, visitedFloors, enemiesOn) : -1, expanded);
                 else renderFPStoFB(fb, gd, gd.levels[ep], pal, cam, meta, zbuf, faithful, inv, true);
-                fbFadeGameplayIn(fb, frame);
+                if (expanded) expanded->compose(fb,g_viewX,g_viewY);
+                fbFadeGameplayIn(expanded ? expanded->frame : fb, frame, expanded != nullptr);
             }
-            SDL_UpdateTexture(tex, nullptr, fb.px.data(), FBW * sizeof(uint32_t));
+            if (!expanded) SDL_UpdateTexture(tex, nullptr, fb.px.data(), FBW * sizeof(uint32_t));
             entryClock += int(elapsedMs) * 60;
             if (entryClock >= (entryLoadFrames + entryFadeFrames) * 1000) {
                 entryClock = -1;
@@ -2834,9 +3020,17 @@ int main(int argc, char** argv) {
             g_viewX = 0; g_viewY = menu::OY(); g_viewW = HUD_W * 2; g_viewH = HUD_H * 2;
             if (sndtest::open()) sndtest::draw(fb);
             else {
-                if (menuMode() == 0)
-                    render(fb, gd, ep, floor, mode, grid, cam, meta, zbuf, faithful, reference, inv);
-                if (padPage()) gamepadMenu.draw(fb, frameStart);
+                if (menuMode() == 0 || editorOpen()) {
+                    if (mode == 3) expanded = prepareGameView();
+                    render(fb, gd, ep, floor, mode, grid, cam, meta, zbuf, faithful, reference, inv, expanded);
+                    if (expanded) {
+                        expanded->compose(fb,g_viewX,g_viewY);
+                        msgs.drawExpanded(expanded->frame,expanded->layout,gd.font,gd.hudIconPal.c[7]);
+                        fb.clear(0); // transparent pause overlay, using the normal menu hit rectangles
+                    }
+                }
+                if (editorOpen()) menu::editor::draw(fb,menuStatus);
+                else if (padPage()) gamepadMenu.draw(fb, frameStart);
                 else {
                     std::string hint;
                     if (!*menuStatus && menuMode() && controls.pad.settings.enabled && controls.pad.connected())
@@ -2845,7 +3039,8 @@ int main(int argc, char** argv) {
                              enemiesOn, gd.build == Build::BZT_June, hint.empty() ? menuStatus : hint.c_str());
                 }
             }
-            con::draw(fb, FBW, FBH, uiScale());
+            if (expanded) con::draw(expanded->frame, expanded->frame.width, expanded->frame.height, uiScale());
+            else con::draw(fb, FBW, FBH, uiScale());
             SDL_UpdateTexture(tex, nullptr, fb.px.data(), FBW * sizeof(uint32_t));
             SDL_SetWindowTitle(win, sndtest::open() ? "ztpp — Sound Test" : "ztpp — Settings");
         } else if (mode == 3) {
@@ -3531,37 +3726,44 @@ int main(int argc, char** argv) {
                 // КОКПИТА) — перекраска в renderReference. Сцена всегда обычной палитрой.
                 Palette scenePal = nvActive() ? gd.nvPal : gd.wallPal;
                 if (reference) { g_viewW = HUD_W * 2; g_viewH = HUD_H * 2; g_viewX = (FBW - g_viewW) / 2; g_viewY = (FBH - g_viewH) / 2;
+                             expanded = prepareGameView();
                              renderReference(fb, gd, gd.levels[ep], scenePal, view, meta, zbuf, inv, false,
                                              usesZtGameplay(gd.build) ? ztHudEnemyCount(gd.levels[ep], cam.floor,
-                                                 visitedFloors, enemiesOn, prevAlive) : -1); }
+                                                 visitedFloors, enemiesOn, prevAlive) : -1, expanded); }
                 else           { g_viewX = 0; g_viewY = 0; g_viewW = FBW; g_viewH = FBH;
                              renderFPStoFB(fb, gd, gd.levels[ep], scenePal, view, meta, zbuf, faithful, inv); }
             }
             // ОВЕРЛЕИ — внутри РЕГИОНА ИГРЫ (g_viewX/Y..+W/H); текст в координатах интерфейса
-            const int VX = g_viewX, VY = g_viewY, VW = g_viewW, VH = g_viewH, US = uiScale();
+            FB& display = expanded ? expanded->frame : fb;
+            const int VX = expanded ? 0 : g_viewX, VY = expanded ? 0 : g_viewY;
+            const int VW = expanded ? display.width : g_viewW, VH = expanded ? display.height : g_viewH, US = uiScale();
             if (!mapOpen) {                                     // на пауза-карте HUD-оверлеи не нужны
             // HUD-СООБЩЕНИЯ: ROM печатает в ЧЁРНУЮ ЖК-ПАНЕЛЬ кокпита (тайлы col2/row20-23 = пиксель 16,160
             // экрана 320×224; messages.hpp шапка). В reference-режиме кладём ТУДА (координата кокпита ×
             // масштаб региона); без кокпита (reference off) — старое место (низ-лево вида, над оружием).
             // June sub_01aeaa uses VDP attr 0xE514: palette line 3, not the line-1 held-weapon palette.
             const uint32_t msgColor = gd.hudIconPal.c[7];
-            if (reference) { const int msc = VW / HUD_W;                      // 320→VW масштаб кокпита
-                             msgs.draw(fb, VX + 16*msc, VY + 160*msc, msc, msgColor, &gd.font); }
-            else           msgs.draw(fb, VX + 14*US, VY + VH - 188*US, 2*US, msgColor, &gd.font);
+            if (expanded) {
+                expanded->compose(fb,g_viewX,g_viewY);
+                msgs.drawExpanded(display,expanded->layout,gd.font,gd.hudIconPal.c[7]);
+            } else if (reference) {
+                const int msc = g_viewW / HUD_W;
+                msgs.draw(fb,g_viewX+16*msc,g_viewY+160*msc,msc,msgColor,&gd.font);
+            } else msgs.draw(fb,VX+14*US,VY+VH-188*US,2*US,msgColor,&gd.font);
             (void)deathTimer;   // ZT: смерти НЕТ надписи (был нефейтфул «WASTED», не срабатывал) — только white-out + DECEASED
             { int cy = VY + 8*US;                            // индикаторы читов (отладка) — верх региона
-              if (player().godmode)   { drawText(fb, VX + VW - 130*US, cy, "GOD MODE",  0xFF50FF50u, US); cy += 12*US; }
-              if (enemiesFrozen())    { drawText(fb, VX + VW - 130*US, cy, "ENEMIES FROZEN", 0xFF50FF50u, US); cy += 12*US; }
+              if (player().godmode)   { drawText(display, VX + VW - 130*US, cy, "GOD MODE",  0xFF50FF50u, US); cy += 12*US; }
+              if (enemiesFrozen())    { drawText(display, VX + VW - 130*US, cy, "ENEMIES FROZEN", 0xFF50FF50u, US); cy += 12*US; }
               if (spdMsg > 0) { char sb[40]; std::snprintf(sb, sizeof sb, "ENEMY SPEED %.1f [Y/U]", enemySpeedScale());
-                  drawText(fb, VX + VW - 190*US, cy, sb, 0xFFFFD050u, US); cy += 12*US; --spdMsg; }
+                  drawText(display, VX + VW - 190*US, cy, sb, 0xFFFFD050u, US); cy += 12*US; --spdMsg; }
               if (szMsg > 0) { char sb[48]; std::snprintf(sb, sizeof sb, "SPRITE SIZE %.2f [T/B]", faSpriteSizeK());
-                  drawText(fb, VX + VW - 190*US, cy, sb, 0xFFFFD050u, US); cy += 12*US; --szMsg; } }
+                  drawText(display, VX + VW - 190*US, cy, sb, 0xFFFFD050u, US); cy += 12*US; --szMsg; } }
             if (fullInv) {                                  // индикатор тест-режима «неогранич. инвентарь»
                 char vb[80]; int wv = inv.current;
                 std::snprintf(vb, sizeof(vb), "FULL INV (%d/%d)  %s", int(std::count_if(inv.carried.begin(), inv.carried.end(), [](int id) { return id > 0; })),
                               inv.unlimited ? 99 : inv.capacity, wv < 0 ? "FISTS" : ITEMS[wv].name);
-                drawTextC(fb, VX + VW / 2, VY + 70*US, vb, 0xFF80E0FFu, 2*US);
-                drawTextC(fb, VX + VW / 2, VY + 90*US, "[Z/X] select   [SPACE] fire   [V] exit", 0xFF80C0FFu, US);
+                drawTextC(display, VX + VW / 2, VY + 70*US, vb, 0xFF80E0FFu, 2*US);
+                drawTextC(display, VX + VW / 2, VY + 90*US, "[Z/X] select   [SPACE] fire   [V] exit", 0xFF80C0FFu, US);
             }
             }   // !mapOpen
             // 1C88/1C10: $54078 меняет один из R/G/B через VBlank, затем ждёт
@@ -3570,8 +3772,8 @@ int main(int argc, char** argv) {
                 fbFadeJunePaletteMD(fb, juneTeleportFadeTick,
                                     juneTeleportPhase == JTP_FADE_OUT);
             }
-            con::draw(fb, FBW, FBH, uiScale());   // оверлей консоли (поверх всего)
-            SDL_UpdateTexture(tex, nullptr, fb.px.data(), FBW * sizeof(uint32_t));
+            con::draw(display, display.width, display.height, uiScale());
+            if (!expanded) SDL_UpdateTexture(tex, nullptr, fb.px.data(), FBW * sizeof(uint32_t));
             if (juneTeleportPhase != JTP_NONE) {
                 ++juneTeleportFadeTick;
                 if (juneTeleportFadeTick >= JUNE_PALETTE_FADE_VBLANKS) {
@@ -3620,17 +3822,28 @@ int main(int argc, char** argv) {
         }
 
         SDL_RenderClear(ren);
-        SDL_SetTextureScaleMode(tex, presentLinear() ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);  // фильтр
-        { int ww = FBW, wh = FBH; SDL_GetWindowSize(win, &ww, &wh);
-          SDL_Rect src, dst; presentRects(ww, wh, false, src, dst);   // ⭐ЕДИНЫЙ регион g_view для ВСЕХ экранов (меню в 448-регионе)
-          SDL_RenderCopy(ren, tex, &src, &dst); }
+        if (expanded) {
+            const auto& output = expanded->frame;
+            SDL_UpdateTexture(wideTexture, nullptr, output.px.data(), output.width * sizeof(uint32_t));
+            SDL_SetTextureScaleMode(wideTexture, presentLinear() ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+            SDL_RenderCopy(ren, wideTexture, nullptr, &wideTarget);
+        }
+        if (!expanded || menu) {
+            SDL_SetTextureBlendMode(tex, expanded ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+            SDL_SetTextureScaleMode(tex, presentLinear() ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);  // фильтр
+            int ww = FBW, wh = FBH;
+            SDL_GetWindowSize(win, &ww, &wh);
+            SDL_Rect src, dst;
+            menuRects(ww,wh,src,dst);
+            SDL_RenderCopy(ren, tex, &src, &dst);
+        }
         SDL_RenderPresent(ren);
         // Лимит кадров: все экраны, чей код шагает VBlank-регистр (выбор,
         // заставки, Day 1/Game Over и телепорт June), обязаны выводиться в
         // 60 fps.  Иначе 696EE успевал прокрутить 4 пикселя между двумя
         // кадрами при игровом лимите 15 fps: строка появлялась уже обрезанной
         // у верхней границы и скролл выглядел рваным.
-        int fps = (mapOpen || entryClock >= 0 || selectActive || briefState.idx >= 0 || bootPhase >= 0 || juneStartBrief || juneGameOver
+        int fps = (editorOpen() || mapOpen || entryClock >= 0 || selectActive || briefState.idx >= 0 || bootPhase >= 0 || juneStartBrief || juneGameOver
                    || juneTeleportPhase != JTP_NONE) ? 60 : (frameLimit < 5 ? 5 : frameLimit);
         Uint32 target = (Uint32)(1000 / fps);
         Uint32 spent = SDL_GetTicks() - frameStart;
@@ -3649,6 +3862,7 @@ int main(int argc, char** argv) {
     saveSettings(CFG_PATH, moveSpd, turnSpd, faHStretch(), frameLimit, enemySpeedScale(), faithful, noclip, reference, enemiesOn, gameMapMode()); // автосохранение при выходе
     controls.pad.stop();
     snd::musicStop();
+    if (wideTexture) SDL_DestroyTexture(wideTexture);
     SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);

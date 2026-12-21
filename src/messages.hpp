@@ -307,6 +307,7 @@ struct HudMessages {
     // sc — масштаб шрифта (Letters 8×8). x,y — левый-верх блока. color — ЖЁЛТЫЙ штрих как HP/счётчик врагов
     // (ZT: текст статус-строки той же палитры, idx7 #FCFC24 = gd.heldPal.c[7]).
     // ⭐font = НАСТОЯЩИЙ ZT-шрифт Letters (0x16E758): встроенный FONT8X8 имел жирные глифы («B засвеченная»).
+    void drawExpanded(FB& fb,const gameview::Layout& layout,const ZtFont& font,uint32_t color) const;
     void draw(FB& fb, int x, int y, int sc, uint32_t color = 0xFFFCFC24u, const ZtFont* font = nullptr) const {
         if (queue.empty() || timer <= 0) return;
         const Msg& m = queue.front();

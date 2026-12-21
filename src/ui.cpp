@@ -1,6 +1,7 @@
 // ztpp — src/ui.cpp: холодные функции меню/настроек (отрисовка меню, клики, сохранение/загрузка).
 // Мелкие хелперы (drawText/drawChar/синглтоны презентации) — inline в ui.hpp.
 #include "ui.hpp"
+#include "custom_view.hpp"
 #include "language.hpp"
 #include <vector>
 #include "audio_settings.hpp"
@@ -9,21 +10,99 @@
 
 // BeginScreenTransition ($1C24) publishes before StepPaletteFade ($1CC04).
 // Green, blue and red advance on successive alternate VBlanks.
-void fbFadeGameplayIn(FB& fb, int vblank) {
+void fbFadeGameplayIn(FB& fb, int vblank, bool expanded) {
     const int updates = vblank / 2;
     const int steps[] = {updates / 3, (updates + 2) / 3, (updates + 1) / 3};
     if (steps[0] >= 7) return;
     uint32_t channels[3][256];
     for (int value = 0, level = 0; value < 256; ++value) {
         if (level < 7 && 2 * value > MD_DAC[level] + MD_DAC[level + 1]) ++level;
+        // The expanded renderer also produces colours between DAC levels.
+        // Cap these at the same VBlank thresholds without rounding the target.
+        const int target = expanded ? value : MD_DAC[level];
         for (int ch = 0; ch < 3; ++ch)
-            channels[ch][value] = uint32_t(MD_DAC[std::min(level, steps[ch])]) << (16 - 8 * ch);
+            channels[ch][value] = uint32_t(std::min(target, MD_DAC[steps[ch]])) << (16 - 8 * ch);
     }
     for (auto& pixel : fb.px)
         pixel = 0xff000000u | channels[0][(pixel >> 16) & 255] |
                 channels[1][(pixel >> 8) & 255] | channels[2][pixel & 255];
 }
 
+
+const char* presentAspectName() {
+    constexpr const char* names[] = {"4:3 (CRT)", "1:1 (square)", "Stretch", "16:10", "16:9"};
+    static_assert(std::size(names)==AspectCount);
+    return names[presentAspect()];
+}
+
+void cycleAspect(int direction) {
+    presentAspect() = (presentAspect() + (direction<0 ? AspectCount-1 : 1)) % AspectCount;
+}
+
+GameView& gameView() {
+    static GameView selected = GameView::Classic;
+    return selected;
+}
+
+static constexpr struct { GameView mode; const char* name; const char* option; } views[] = {
+    {GameView::Classic, "CLASSIC", "classic"},
+    {GameView::RealGecko, "REALGECKO", "realgecko"},
+    {GameView::Customizable, "CUSTOMIZABLE", "customizable"}
+};
+
+bool selectGameView(const char* option) {
+    for (const auto& view : views) if (!std::strcmp(option,view.option)) {
+        gameView() = view.mode;
+        return true;
+    }
+    return false;
+}
+
+void cycleGameView(int direction) {
+    const int count = int(std::size(views));
+    for (int i = 0; i < count; ++i) if (gameView() == views[i].mode) {
+        gameView() = views[(i + (direction < 0 ? count-1 : 1)) % count].mode;
+        return;
+    }
+}
+
+const char* gameViewName() {
+    for (auto view : views) if (view.mode == gameView()) return view.name;
+    return views[0].name;
+}
+
+namespace {
+gameview::Style style;
+struct Choice { const char* key; const char* label; };
+constexpr Choice shadingOptions[] = {
+    {"realgecko","REALGECKO"},
+    {"original","ORIGINAL"}, {"smooth","SMOOTH"}, {"distance","DISTANCE"}, {"off","OFF"}
+};
+constexpr Choice gradientOptions[] = {
+    {"smooth","SMOOTH"}, {"dither","DITHER"}, {"extended","EXTENDED"}, {"flat","FLAT"}
+};
+
+template<typename T, size_t N>
+bool selectStyle(T& value, const Choice (&options)[N], const char* key) {
+    for (size_t i=0; i<N; ++i) {
+        if (std::strcmp(key,options[i].key)) continue;
+        value = T(i);
+        return true;
+    }
+    return false;
+}
+
+template<typename T, size_t N>
+void cycleStyle(T& value, const Choice (&)[N], int direction) {
+    value = T((int(value) + int(N) + (direction < 0 ? -1 : 1)) % int(N));
+}
+}
+
+const gameview::Style& gameViewStyle() { return style; }
+bool selectShading(const char* option) { return selectStyle(style.shading,shadingOptions,option); }
+bool selectGradient(const char* option) { return selectStyle(style.background,gradientOptions,option); }
+void cycleShading(int direction) { cycleStyle(style.shading,shadingOptions,direction); }
+void cycleGradient(int direction) { cycleStyle(style.background,gradientOptions,direction); }
 
 namespace menu {
 namespace {
@@ -56,9 +135,9 @@ std::vector<Row> rows(int page, bool bzt) {
     auto entry = [&](int y, MenuAction action, const char* label) {
         list.push_back({line(y), action, label});
     };
-    auto command = [&](int y, MenuAction action, const char* label) {
+    auto command = [&](int y, MenuAction action, const char* label, int x=112) {
         // Empty space to the right of a command must not activate it.
-        list.push_back({area(112, y, menuTextWidth(uiLang::tr(label), 2) + 16), action, label});
+        list.push_back({area(x, y, menuTextWidth(uiLang::tr(label), 2) + 16), action, label});
     };
     auto slider = [&](int i, MenuAction dec, const char* label) {
         list.push_back({line(sliderY(i)), dec, label, i});
@@ -84,6 +163,9 @@ std::vector<Row> rows(int page, bool bzt) {
     }
 
     const bool debug = menuMode() == 2;
+    const bool expanded = !debug && page == 0 && !bzt && gameView() != GameView::Classic;
+    const int step = expanded ? 28 : height;
+    int footer = (debug || !menuPreGame()) ? 304 : 336;
     entry(16, MA_PAGE, debug ? "DEBUG:" : "OPTIONS:");
     if (debug) {
         if (page == 0) {
@@ -97,12 +179,30 @@ std::vector<Row> rows(int page, bool bzt) {
             entry(160, MA_CAMERA_INTERP, "CAMERA INTERP:");
         }
     } else if (page == 0) {
+        if (!bzt) { entry(64, MA_VIEW, "GAME VIEW:"); list.back().bounds.w = 520*K(); }
         slider(1, MA_FL_DEC, "FRAME LIMIT:");
-        entry(128, MA_FULLSCREEN, "FULLSCREEN:");
-        entry(160, MA_ASPECT, "ASPECT:");
-        entry(192, MA_FILTER, "FILTER:");
-        entry(224, MA_LANGUAGE, "LANGUAGE:");
-        if (!bzt) entry(256, MA_MEGA_SCALING, "MEGA SCALING:");
+        int y = 128;
+        auto videoRow = [&](MenuAction action, const char* text) {
+            entry(y,action,text);
+            list.back().bounds.h = step*K();
+            if (action == MA_SHADING || action == MA_GRADIENT)
+                list.back().bounds.w = 512*K(); // include the right arrow for long localized choices
+            y += step;
+        };
+        videoRow(MA_FULLSCREEN, "FULLSCREEN:");
+        videoRow(MA_ASPECT, "ASPECT:");
+        videoRow(MA_FILTER, "FILTER:");
+        videoRow(MA_LANGUAGE, "LANGUAGE:");
+        if (!bzt) videoRow(MA_MEGA_SCALING, "MEGA SCALING:");
+        if (expanded) {
+            if (gameView()==GameView::Customizable) {
+                videoRow(MA_CUSTOM, "CUSTOMIZE VIEW");
+            } else {
+                videoRow(MA_SHADING, "SHADING:");
+                videoRow(MA_GRADIENT, "GRADIENT:");
+            }
+            footer = y + (menuPreGame() ? step : 8);
+        }
     } else if (page == 1) {
         slider(0, MA_SV_DEC, "VOLUME:");
         if (pcmMusic()) slider(1, MA_PCM_VOL_DEC, "PCM VOLUME:");
@@ -125,11 +225,18 @@ std::vector<Row> rows(int page, bool bzt) {
         for (int i = 0; i < GA_COUNT; ++i)
             list.push_back({area(56 + (i/6)*304, 96 + (i%6)*height, 256), MenuAction(MA_KEYBIND+i), labels[i]});
     }
-    if (!debug && menuPreGame()) command(288, MA_PASSWORD, "ENTER PASSWORD");
-    const int footer = (debug || !menuPreGame()) ? 304 : 336;
-    command(footer, MA_SAVE, "SAVE SETTINGS");
-    command(footer+height, MA_QUIT, "QUIT GAME");
-    command(footer+2*height, MA_BACK, "BACK");
+    auto footerRow = [&](int y, MenuAction action, const char* text, int x=112) {
+        command(y,action,text,x);
+        list.back().bounds.h = step*K();
+    };
+    if (!debug && menuPreGame()) {
+        const int y = expanded ? footer-step : 288;
+        footerRow(y, MA_PASSWORD, "ENTER PASSWORD");
+        footerRow(y, MA_LOADGAME, "LOAD GAME", 400);
+    }
+    footerRow(footer, MA_SAVE, "SAVE SETTINGS");
+    footerRow(footer+step, MA_QUIT, "QUIT GAME");
+    footerRow(footer+2*step, MA_BACK, "BACK");
     return list;
 }
 
@@ -137,11 +244,20 @@ MenuAction actionFor(const Row& row, int direction) {
     if (row.slider >= 0)
         return direction ? MenuAction(row.action + (direction > 0)) : MA_NONE;
     if (row.action == MA_PAGE) return direction < 0 ? MA_PREV_PAGE : MA_PAGE;
+    if (row.action == MA_CUSTOM) return MA_CUSTOM;
+    if (row.action == MA_VIEW) return direction < 0 ? MA_PREV_VIEW : MA_VIEW;
+    if (row.action == MA_SHADING) return direction < 0 ? MA_PREV_SHADING : MA_SHADING;
+    if (row.action == MA_GRADIENT) return direction < 0 ? MA_PREV_GRADIENT : MA_GRADIENT;
     if (row.action == MA_ASPECT) return direction < 0 ? MA_PREV_ASPECT : MA_ASPECT;
     if (row.action == MA_PRESET)
         return MenuAction(MA_PRESET + (curPreset() + (direction < 0 ? -1 : 1) + NUM_PRESETS) % NUM_PRESETS);
     if (direction && row.action >= MA_KEYBIND && row.action < MA_KEYBIND+GA_COUNT) {
         cursor() = MenuAction(MA_KEYBIND + (row.action-MA_KEYBIND+6) % GA_COUNT);
+        return MA_NONE;
+    }
+    if (direction && menuMode()==1 && menuPreGame() &&
+        (row.action==MA_PASSWORD || row.action==MA_LOADGAME)) {
+        cursor() = direction<0 ? MA_PASSWORD : MA_LOADGAME;
         return MA_NONE;
     }
     // Left/right must never trigger one-shot commands such as save or quit.
@@ -200,7 +316,8 @@ MenuAction menuHit(int x, int y, int page, bool bzt, double& frac) {
             frac = x == b.x + b.w - 1 ? 1.0 : double(x - b.x) / b.w;
             return MenuAction(row.action + 2);
         }
-        if (row.action == MA_PAGE || row.action == MA_ASPECT || row.action == MA_LANGUAGE || row.action == MA_PRESET) {
+        if (row.action == MA_PAGE || row.action == MA_VIEW || row.action == MA_SHADING ||
+            row.action == MA_GRADIENT || row.action == MA_ASPECT || row.action == MA_LANGUAGE || row.action == MA_PRESET) {
             const auto left = area(valueX - 8, 0, 40);
             if (x >= left.x && x < left.x + left.w) return actionFor(row, -1);
         }
@@ -324,6 +441,10 @@ void drawMenu(FB& fb, double mv, double tn, int fps, double espd, int page,
             case MA_LANGUAGE: choice(uiLang::russian() ? "РУССКИЙ" : "ENGLISH"); break;
             case MA_FL_DEC: number(fps, 5, 60, "%.0f FPS"); break;
             case MA_FULLSCREEN: text = toggle(presentFullscreen()); break;
+            case MA_VIEW: choice(gameViewName()); break;
+            case MA_CUSTOM: text="F6"; break;
+            case MA_SHADING: choice(shadingOptions[int(style.shading)].label); break;
+            case MA_GRADIENT: choice(gradientOptions[int(style.background)].label); break;
             case MA_ASPECT: choice(presentAspectName()); break;
             case MA_FILTER: text = presentLinear() ? "LINEAR" : "NEAREST"; break;
             case MA_MEGA_SCALING: text = toggle(megaScaling()); break;
@@ -380,6 +501,9 @@ void saveSettings(const char* path, double mv, double tn, double st, int fps, do
       << "enemies="    << (en ? 1 : 0) << "\n"
       << "game_map="   << (gm ? 1 : 0) << "\n"
       << "bzt_reveal_all_maps=" << (bztRevealAllMaps() ? 1 : 0) << "\n"
+      << "game_view=" << int(gameView()) << "\n"
+      << "view_shading=" << shadingOptions[int(style.shading)].key << "\n"
+      << "view_gradient=" << gradientOptions[int(style.background)].key << "\n"
       << "aspect_mode=" << presentAspect() << "\n"
       << "filter_linear=" << (presentLinear() ? 1 : 0) << "\n"
       << "mega_scaling=" << int(megaScaling()) << "\n"
@@ -405,6 +529,7 @@ void saveSettings(const char* path, double mv, double tn, double st, int fps, do
       << "camera_interpolation=" << (interpolateCamera() ? 1 : 0) << "\n"
       << "sim_base_fps=" << simBaseFps() << "\n"
       << "internal_res=" << faIntRes() << "\n";
+    custom::write(f);
     f << "control_preset=" << curPreset() << "\n";                                       // активный пресет управления
     for (int p = 0; p < NUM_PRESETS; ++p) for (int a = 0; a < GA_COUNT; ++a)             // 4 пресета × 12 биндингов
         f << gaIniKey(a) << "_p" << p << "=" << keyBindP(p, a) << "\n";
@@ -413,12 +538,14 @@ void saveSettings(const char* path, double mv, double tn, double st, int fps, do
 bool loadSettings(const char* path, double& mv, double& tn, double& st, int& fps, double& es, bool& fa, bool& nc, bool& ref, bool& en, bool& gm) {
     std::ifstream f(path);
     if (!f) return false;
+    custom::reset();
     auto audio = AudioSettings::current();
     std::string line;
     while (std::getline(f, line)) {
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k.rfind("custom.",0)==0) { if (!v.empty() && v.back()=='\r') v.pop_back(); custom::read(k,v); continue; }
         double d = std::atof(v.c_str());
         if (audio.parse(k, d)) continue;
         if      (k == "move_speed")  mv = d;
@@ -432,7 +559,13 @@ bool loadSettings(const char* path, double& mv, double& tn, double& st, int& fps
         else if (k == "enemies")     en = (d != 0);
         else if (k == "game_map")    gm = (d != 0);
         else if (k == "bzt_reveal_all_maps") bztRevealAllMaps() = (d != 0);
-        else if (k == "aspect_mode") presentAspect() = (int)d;
+        else if (k == "game_view") {
+            gameView() = GameView::Classic;
+            for (auto view : views) if (d == int(view.mode)) gameView() = view.mode;
+        }
+        else if (k == "view_shading") selectShading(v.c_str());
+        else if (k == "view_gradient") selectGradient(v.c_str());
+        else if (k == "aspect_mode") presentAspect() = d>=0 && d<AspectCount ? int(d) : AspectCRT;
         else if (k == "filter_linear") presentLinear() = (d != 0);
         else if (k == "mega_scaling" || k == "sega_cd_mode") megaScaling() = (d != 0);
         else if (k == "fullscreen")  presentFullscreen() = (d != 0);

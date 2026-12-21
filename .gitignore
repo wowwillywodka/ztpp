@@ -41,6 +41,7 @@ build_win_x86.bat
 *.png
 !map_diag.png
 !screenshot.png
+!docs/screenshots/customizable-*.png
 shots/*
 !shots/MAP_*.png
 videos/

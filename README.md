@@ -8,12 +8,11 @@ ZTPP is a C++17 and SDL2 port of **Zero Tolerance** and **Zero Tolerance Undergr
 for the Sega Mega Drive / Genesis. It recreates the original first-person view, cockpit HUD,
 combat and campaigns, with optional improvements for modern displays and controls.
 
-**0.8.1 is a release candidate.** This README covers the source in this branch.
-The [0.8 demo download](https://github.com/wowwillywodka/ztpp/releases/tag/demo-v0.8)
-is an earlier build.
+[Downloads](https://github.com/wowwillywodka/ztpp/releases) · [Customizable screenshots](#customizable-screenshots)
 
 Highlights in **0.8.1** include the German edition, Russian translations and menus,
-ZT level hacks, remappable gamepads, Mega Scaling, Dual YM2612 and custom music.
+ZT level hacks, remappable gamepads, two expanded first-person views, Mega Scaling,
+Dual YM2612 and custom music.
 The [changelog](CHANGELOG.md#english) also covers fixes to enemy behaviour, weapons,
 stairs, elevators and the Underground subway sequence.
 
@@ -22,6 +21,9 @@ stairs, elevators and the Underground subway sequence.
 [Quick start](#quick-start) · [ROMs and saves](#roms-and-saves) · [Keyboard and mouse](#keyboard-and-mouse) · [Display](#display-and-gameplay) · [Audio](#audio) · [Gamepads](#gamepads) · [Project goals](#project-goals)
 
 ## Quick start
+
+On Windows, extract the entire **x64** or **x86** archive and keep `SDL2.dll` next
+to `ztpp.exe`. The 32-bit **x86** build requires a CPU with SSE2.
 
 On Mac, choose **x86_64** for Intel (macOS 10.15 Catalina or later) or **arm64** for
 Apple Silicon (macOS 11 Big Sur or later). The release binaries include SDL2.
@@ -51,6 +53,9 @@ Both campaigns are playable from start to finish. The launcher identifies the RO
 | Supported Russian translations and ZT level hacks | `profiles/hacks/<SHA-256>/` |
 
 Each profile holds game settings, **five numbered saves and one quicksave**.
+On the title screen, choose **Options → Load Game** to resume directly from any slot.
+Press **Esc** in the slot list to return to Options.
+
 Portable builds use the current working directory for profiles and shared settings.
 If you launch from a terminal, run the program from the same directory each time.
 The macOS app bundle uses `~/Library/Application Support/ztpp/`.
@@ -127,11 +132,53 @@ Remap gameplay actions under **Options → Controls**. For console commands see 
 - **Game → Game Speed** sets the simulation rate. New profiles start at **12 Hz**.
   **Video → Frame Limit** controls rendering separately, from 5 to 60 FPS, with a default of 15.
   For smoother motion at the same gameplay speed, leave Game Speed at 12 Hz and try 60 FPS.
-- **Video → Aspect** offers 4:3, square pixels, 16:10 and stretch. The window fits the selected
+- **Video → Game View** defaults to **Classic**. Select **RealGecko** for a full-width
+  world with instruments along the bottom. The horizontal field of view is 90° at 4:3
+  and expands on wider displays. This works in a window and in fullscreen (**F11**).
+  Menus and the map keep their original layout. The new view is based on
+  [RealGecko’s Zero Tolerance port](https://github.com/Real-Gecko/zero-tolerance).
+  Two independent settings appear on the Video page when this view is active.
+  - **Shading** defaults to **RealGecko**, which blends adjacent lighting steps on walls
+    and keeps the ROM's steps on sprites. **Smooth** also blends the sprite steps.
+    Both modes derive RGB colours from the ROM lighting tables to remove alternating
+    stripes without blurring textures. **Original** preserves the ROM steps and dithering.
+    **Distance** darkens distant objects even on bright floors. **Off** disables distance
+    shading. Night vision keeps its own palette.
+  - **Gradient** controls the floor and ceiling. **Smooth** softens the original colour
+    bands, **Dither** uses the ROM pixel pattern, **Extended** stretches the gradient
+    over the full scene height, and **Flat** uses solid colours. The default is **Smooth**.
+- Select **Video → Game View → Customizable** and choose **Customize View**, or press
+  **F6** during gameplay to open the live editor. **F6** returns to the game.
+  In **Shading → Original Smooth**, adjust the transition width between the
+  game's lighting levels and the amount of wall dithering.
+  Both expanded views show the enemy count at the left edge and health at
+  the right, and the five inventory slots centred below the weapon. In
+  **F6 → HUD**, choose the mini-map corner, size and transparency for both views.
+  **F6 → Presets** saves up to eight custom views per game profile.
+  Messages appear above the bar. Damage flashes follow the cockpit palette along the edges
+  of the view, keeping the centre and weapon clear.
+  In ZT both views extend the city and space panoramas above
+  and below the original image using the ROM palette. The sniper building
+  also extends beyond the original viewport. No extra files are needed.
+  See [Fullscreen Customizable](CUSTOM_VIEW.md) for controls and Space Lab profiles.
+- **Video → Aspect** offers 4:3, square pixels, 16:10, 16:9 and stretch. The window fits the selected
   aspect ratio automatically. The separate render scale setting has been removed.
 - **Game → Enemy Count** defaults to **Original**, which tracks the first unsecured floor.
   **Current Floor** includes dormant enemies on your floor. Clearance and passwords follow the same rules in both modes.
 - **Game → Inventory** lets you switch between the original five slots and unlimited inventory.
+
+### Customizable screenshots
+
+All three screenshots use **Customizable** at **16:9** with **Mega Scaling** enabled.
+The space station shows the default preset. Press **F6** to adjust the view and
+**F11** to enter or leave fullscreen.
+
+![Zero Tolerance on the space station with the shotgun, expanded starfield and default HUD](docs/screenshots/customizable-station.png)
+
+| Zero Tolerance · City skyline | Zero Tolerance Underground · Service corridor |
+| --- | --- |
+| ![City windows with the mini-map at the top right](docs/screenshots/customizable-city.png) | ![Two ceiling enemies with the mini-map at the bottom right](docs/screenshots/customizable-underground.png) |
+| Mini-map at 105% size, 30% transparent | Mini-map at 95% size, 25% transparent |
 
 ### Mega Scaling
 
@@ -212,7 +259,6 @@ extra SDL mappings are read from `gamecontrollerdb.txt` in that directory at sta
 
 - Online co-op for up to **8 players**.
 - Support for **Beyond Zero Tolerance**.
-- A customizable fullscreen mode.
 
 ## Build from source
 
@@ -318,12 +364,11 @@ ZTPP — порт **Zero Tolerance** и **Zero Tolerance Underground** с Sega M
 на C++17 и SDL2. В нём воссозданы обе кампании, вид от первого лица, оригинальная приборная
 панель и боевая система. Для современных экранов и устройств ввода есть дополнительные настройки.
 
-**Версия 0.8.1 — релиз-кандидат.** Это руководство относится к исходникам в текущей ветке.
-По [ссылке на демоверсию 0.8](https://github.com/wowwillywodka/ztpp/releases/tag/demo-v0.8)
-доступна более ранняя сборка.
+[Скачать сборки](https://github.com/wowwillywodka/ztpp/releases) · [Скриншоты режима Customizable](#customizable-ru)
 
 В **0.8.1** добавлены немецкая версия, русские переводы и меню, поддержка хаков уровней ZT,
-настраиваемые геймпады, Mega Scaling, Dual YM2612 и своя музыка.
+настраиваемые геймпады, два расширенных вида от первого лица, Mega Scaling,
+Dual YM2612 и своя музыка.
 В [истории изменений](CHANGELOG.md#русский) также описаны исправления поведения врагов,
 оружия, лестниц, лифтов и поездов в Underground.
 
@@ -332,6 +377,9 @@ ZTPP — порт **Zero Tolerance** и **Zero Tolerance Underground** с Sega M
 [Быстрый старт](#быстрый-старт) · [Сохранения](#rom-и-сохранения) · [Клавиатура и мышь](#клавиатура-и-мышь) · [Изображение](#изображение-и-игровой-процесс) · [Звук](#звук) · [Геймпады](#геймпады) · [Цели проекта](#цели-проекта)
 
 ## Быстрый старт
+
+В Windows распакуйте архив **x64** или **x86** целиком. Оставьте `SDL2.dll` рядом
+с `ztpp.exe`. Для 32-битной сборки **x86** нужен процессор с поддержкой SSE2.
 
 Для Mac с процессором Intel выбирайте **x86_64** (от macOS 10.15 Catalina),
 для Apple Silicon — **arm64** (от macOS 11 Big Sur). SDL2 уже входит в сборку.
@@ -362,6 +410,9 @@ ZTPP — порт **Zero Tolerance** и **Zero Tolerance Underground** с Sega M
 | Поддерживаемые русские переводы и хаки уровней ZT | `profiles/hacks/<SHA-256>/` |
 
 В профиле хранятся настройки игры, **пять нумерованных сохранений и одно быстрое**.
+Чтобы продолжить с любого слота, на титульном экране выберите **Options → Загрузить**.
+Клавиша **Esc** вернёт из списка слотов в настройки.
+
 Портативная сборка хранит профили и общие настройки в текущей рабочей папке.
 Если запускаете игру из терминала, каждый раз открывайте одну и ту же папку.
 На macOS версия в виде приложения `.app` использует `~/Library/Application Support/ztpp/`.
@@ -443,12 +494,59 @@ SeregaZ и все три таблицы уровней ZMAP. Успешная п
 - **Игра → Скорость игры** задаёт частоту игровой логики. Для новых профилей это **12 Гц**.
   **Видео → Лимит кадров** задаёт частоту отрисовки от 5 до 60 FPS, по умолчанию 15.
   Чтобы сделать движение плавнее и сохранить темп игры, оставьте 12 Гц и попробуйте 60 FPS.
-- **Видео → Формат экрана** позволяет выбрать 4:3, квадратные пиксели, 16:10 или растяжение.
+- В **Видео → Вид игры** по умолчанию выбран **Classic**. В режиме **RealGecko** мир
+  занимает всю ширину окна, а приборы собраны внизу. Угол обзора по горизонтали
+  составляет 90° при 4:3 и увеличивается на широких экранах. Оба вида доступны
+  в окне и на полном экране (**F11**). Меню и карта сохраняют исходную компоновку.
+  Образцом для нового вида послужил [порт RealGecko](https://github.com/Real-Gecko/zero-tolerance).
+  При выборе RealGecko в разделе «Видео» появляются две независимые настройки.
+  - **Шейдинг** по умолчанию работает в режиме RealGecko. На стенах переходы между
+    уровнями освещения плавные, а на спрайтах сохраняются ступени из ROM.
+    «Плавный» сглаживает переходы и на спрайтах. Оба режима вычисляют цвета RGB
+    по таблицам освещения из ROM, убирая полосы без размытия текстур.
+    «Оригинал» сохраняет ступени и чередование пикселей из ROM. «По дальности»
+    затемняет удалённые объекты даже на светлых этажах. «Выкл» отключает затенение по расстоянию.
+    У ночного видения сохраняется своя палитра.
+  - **Градиент** задаёт вид пола и потолка. «Плавный» сглаживает переходы цветов,
+    «Дизеринг» возвращает узор из ROM, «Растянутый» распределяет градиент на всю
+    высоту сцены, а «Однотонный» заливает пол и потолок сплошными цветами.
+    По умолчанию выбран градиент «Плавный».
+- Выберите **Видео → Вид игры → Настраиваемый**, затем **Настроить вид**.
+  Во время игры **F6** открывает редактор и возвращает в игру.
+  В разделе **Шейдинг → Ориг. плавный** можно настроить ширину переходов
+  между ступенями освещения из игры и выраженность дизеринга на стенах.
+  В обоих расширенных режимах число врагов находится слева, здоровье справа,
+  пять слотов инвентаря по центру. В разделе **F6 → Интерфейс** выберите
+  угол, размер и прозрачность мини-карты для обоих режимов. В разделе
+  **F6 → Пресеты** можно сохранить до восьми вариантов вида для каждого
+  игрового профиля. Сообщения появляются над панелью.
+  При уроне края экрана вспыхивают в цвет фона кабины. Центр изображения
+  и оружие сохраняют свои цвета.
+  В ZT оба режима достраивают панорамы города и космоса сверху и снизу
+  в палитре игры. Здание со снайпером видно и за границами исходного
+  игрового окна. Дополнительные файлы для этого не нужны.
+  [Управление и импорт настроек Space Lab](CUSTOM_VIEW.md#редактор-вида).
+- **Видео → Формат экрана** позволяет выбрать 4:3, квадратные пиксели, 16:10, 16:9 или растяжение.
   Размер окна подбирается автоматически. Отдельная настройка масштаба рендеринга убрана.
 - **Игра → Враги на HUD** по умолчанию показывает врагов на первом незачищенном этаже.
   Режим **Текущий этаж** учитывает всех врагов на этаже игрока, включая ещё не обнаруженных.
   Правила зачистки и выдачи паролей одинаковы в обоих режимах.
 - **Игра → Инвентарь** позволяет выбрать пять слотов, как в оригинале, или снять ограничение.
+
+<a id="customizable-ru"></a>
+
+### Скриншоты режима Customizable
+
+Все три кадра сняты в режиме **Настраиваемый** с форматом экрана **16:9**
+и включённым **Mega Scaling**. На космической станции показан стандартный
+пресет. Клавиша **F6** открывает редактор вида, **F11** переключает полноэкранный режим.
+
+![Zero Tolerance на космической станции с дробовиком, звёздной панорамой и стандартной панелью режима Customizable](docs/screenshots/customizable-station.png)
+
+| Zero Tolerance · Панорама города | Zero Tolerance Underground · Служебный коридор |
+| --- | --- |
+| ![Вид на город через окна и мини-карта справа сверху](docs/screenshots/customizable-city.png) | ![Два противника на потолке и мини-карта справа снизу](docs/screenshots/customizable-underground.png) |
+| Размер карты 105%, прозрачность 30% | Размер карты 95%, прозрачность 25% |
 
 ### Mega Scaling
 
@@ -537,7 +635,6 @@ X или Delete очищает выбранное назначение. У бы�
 
 - Кооперативная игра по сети для **8 игроков**.
 - Поддержка **Beyond Zero Tolerance**.
-- Настраиваемый полноэкранный режим.
 
 ## Сборка из исходников
 

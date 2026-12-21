@@ -1010,13 +1010,7 @@ void renderFaithful(PutFn&& put, int W, int H, const Level& lvl, const Palette& 
         }
     }
 
-    // rcOffsetEye snaps the walking camera to 8.8 for wall discovery. Keep
-    // the same eye offset but restore the in-between part for sprites.
-    Camera spriteEye = cam;
-    if (faCamBack() && megaScaling() && ztReleaseEffects()) {
-        spriteEye.px += camIn.px - std::round(camIn.px * 256) / 256;
-        spriteEye.py += camIn.py - std::round(camIn.py * 256) / 256;
-    }
+    const Camera spriteEye = rcSpriteEye(cam,camIn);
     // ДЕКОР/ВРАГИ-БИЛБОРДЫ: при faDecorFullRes (дефолт) — ПОСЛЕ блита в ПОЛНОМ разрешении (см. ниже, как VDP-
     // спрайты оригинала). При выкл. — СТАРЫЙ путь в nat=128 (удваивается блитом = half-res, для сравнения).
     if (!faDecorFullRes() && faDecor() && !faWallsOnly() && meta.obj && meta.obj->count > 0)

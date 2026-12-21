@@ -40,8 +40,8 @@ if(BUILD_TESTING)
             PATHS "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/.." "${CMAKE_SOURCE_DIR}/../zt_disasm/ztu/build" NO_DEFAULT_PATH)
   if(ZTPP_TEST_ROM)
     add_test(NAME stair_landing_faces COMMAND stair_camera_test "${ZTPP_TEST_ROM}")
-    add_executable(world_render_test tests/world_render.cpp src/raycaster.cpp src/zt_random.cpp
-                   src/render/transit_view.cpp src/render/effect_sprite.cpp src/render/smooth_sprite.cpp
+    add_executable(world_render_test tests/world_render.cpp src/render/game_view.cpp src/render/sniper_overlay.cpp src/raycaster.cpp src/zt_random.cpp
+                   src/render/transit_view.cpp src/render/effect_sprite.cpp src/render/smooth_sprite.cpp src/render/shading.cpp src/render/custom_view.cpp src/render/custom_scene.cpp
                    src/rom/background.cpp src/rom/enemy_sprites.cpp src/rom/gamedata.cpp
                    src/rom/level.cpp src/rom/rom.cpp)
     target_include_directories(world_render_test PRIVATE src src/render src/rom)
@@ -196,7 +196,7 @@ endif()
 
 if(BUILD_TESTING AND (ZTPP_TEST_ROM OR ZTPP_TEST_ZTU_ROM) AND NOT ZTPP_NO_SDL)
   add_library(weapon_test_support STATIC src/profile.cpp src/rom/rom_identity.cpp src/menu_font.cpp src/language.cpp src/weapons.cpp src/actors.cpp src/zt_random.cpp
-              src/raycaster.cpp src/render/transit_view.cpp src/render/effect_sprite.cpp src/render/smooth_sprite.cpp
+              src/raycaster.cpp src/render/transit_view.cpp src/render/effect_sprite.cpp src/render/smooth_sprite.cpp src/render/shading.cpp src/render/custom_view.cpp src/render/custom_scene.cpp
               src/rom/gamedata.cpp src/rom/background.cpp src/rom/enemy_sprites.cpp
               src/rom/level.cpp src/rom/rom.cpp src/render/sound.cpp src/render/gems_original.cpp
               src/opn2/ym3438.c src/z80/z80.c)
@@ -225,7 +225,7 @@ if(BUILD_TESTING AND (ZTPP_TEST_ROM OR ZTPP_TEST_ZTU_ROM) AND NOT ZTPP_NO_SDL)
              $<TARGET_FILE:level_hack_test> $<TARGET_FILE:ztpp> "${ZTPP_TEST_ROM}" "${ZTPP_TEST_ZTU_ROM}")
 
     add_executable(pcm_music_test tests/pcm_music.cpp src/audio_settings.cpp
-                   src/launcher_audio_sdl.cpp src/launcher_data.cpp src/ui.cpp src/soundtest.cpp)
+                   src/launcher_audio_sdl.cpp src/launcher_data.cpp src/ui.cpp src/custom_menu.cpp src/soundtest.cpp)
     target_link_libraries(pcm_music_test PRIVATE weapon_test_support)
     add_test(NAME pcm_music COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/pcm_music.py"
              $<TARGET_FILE:pcm_music_test> "${ZTPP_TEST_ROM}" "${ZTPP_TEST_ZTU_ROM}")
@@ -252,6 +252,6 @@ if(BUILD_TESTING AND (ZTPP_TEST_ROM OR ZTPP_TEST_ZTU_ROM) AND NOT ZTPP_NO_SDL)
     add_test(NAME german_objects_and_lighting COMMAND objects_and_lighting_test "${ZTPP_TEST_GERMAN_ROM}")
     set_tests_properties(german_objects_and_lighting PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 60)
   endif()
-  target_sources(pause_map_test PRIVATE src/mapview.cpp src/map_icons.cpp src/ui.cpp src/audio_settings.cpp)
-  target_sources(menu_navigation_test PRIVATE src/ui.cpp src/audio_settings.cpp)
+  target_sources(pause_map_test PRIVATE src/mapview.cpp src/map_icons.cpp src/ui.cpp src/custom_menu.cpp src/audio_settings.cpp)
+  target_sources(menu_navigation_test PRIVATE src/ui.cpp src/custom_menu.cpp src/audio_settings.cpp)
 endif()

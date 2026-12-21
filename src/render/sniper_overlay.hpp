@@ -205,82 +205,25 @@ inline bool aimKill() {
 }
 
 // ── рендер ──────────────────────────────────────────────────────────────────
-// Low-pri оверлей: буфер MD-вьюпорта 256×80 (0 = прозрачно), сэмплится в bgAt (за стенами).
-inline uint32_t* ovBuf() { static std::vector<uint32_t> b(256 * 80); return b.data(); }
+// The overlay stays at native pixel density. Expanded views add room
+// around the central 256x80 area, keeping the aim point at (128,40).
+struct LowLayer {
+    int padX=0, padY=0, width=256, height=80;
+    std::vector<uint32_t> pixels;
+};
+inline LowLayer& lowLayer() { static LowLayer buffer; return buffer; }
 inline bool& ovOn() { static bool v = false; return v; }
+void buildFrame(bool cityBg,int angRam,int pyRam,int floorNo,int cabin,
+                int sceneWidth=0,int sceneHeight=0,int scrollFraction=0);
 
-// Блит спрайта w×h тайлов (column-major, как MD SAT) в буфер вьюпорта; SAT-коорд (офсет 128),
-// вьюпорт = экран MD (32,40)-(288,120): vx = satX−160, vy = satY−168.
-template <class TileArr>
-inline void blitSprite(TileArr tiles, int nTiles, int base, int satX, int satY,
-                       int w, int h, bool hf, bool vf) {
-    const Palette& pal = nvActive() ? gfx().night : gfx().city;
-    uint32_t* ov = ovBuf();
-    for (int tc = 0; tc < w; ++tc)
-        for (int tr = 0; tr < h; ++tr) {
-            int ti = base + tc * h + tr;
-            if (ti < 0 || ti >= nTiles) continue;
-            int ox = (hf ? (w - 1 - tc) : tc) * 8, oy = (vf ? (h - 1 - tr) : tr) * 8;
-            for (int r = 0; r < 8; ++r)
-                for (int c = 0; c < 8; ++c) {
-                    uint32_t px = tiles[ti][(vf ? 7 - r : r) * 8 + (hf ? 7 - c : c)];
-                    if (!px) continue;
-                    int vx = satX - 160 + ox + c, vy = satY - 168 + oy + r;
-                    if (vx < 0 || vx >= 256 || vy < 0 || vy >= 80) continue;
-                    ov[vy * 256 + vx] = pal.c[px];
-                }
-        }
-}
-
-// 2404: построение оверлея на кадр. cityBg = городская панорама (гейт ed3e: -$58e6==0).
-// angRam = МД-угол (-$71fc, 0..511), pyRam = -$7212 (Y·256), cabin = $FF116E (−64..64).
-inline void buildFrame(bool cityBg, int angRam, int pyRam, int floorNo, int cabin) {
-    State& s = st(); Gfx& g = gfx();
-    ovOn() = false;
-    if (!cityBg || !g.ok) { s.scrX = 0; return; }
-    std::memset(ovBuf(), 0, 256 * 80 * sizeof(uint32_t));
-    ovOn() = true;
-    s.lastPyRam = pyRam;
-    int d2 = (int)((uint16_t)(-(int)(int16_t)angRam * 2 + 0x210 - (pyRam >> 6)) & 0x3FF);
-    if (d2 == 0 || d2 >= 0x1A0) return;               // 2442: здание за кадром (scrX НЕ трогается)
-    s.scrX = 0;                                       // 2444: clr -$6f86 (перезапишется при active)
-    // ЗДАНИЕ (2484..2508) — рисуем ПЕРВЫМ (низ стека SAT: спрайт снайпера в ROM эмитится раньше = выше)
-    int d3 = 0x13, bx = d2;
-    if (d2 < 0xA0)        { d3 = d2 >> 3; bx = (d2 & 7) + 0x98; }   // левый край: слот режет колонки
-    else if (d2 > 0x100)  { d3 = (0x1A0 - d2) >> 3; }               // правый край
-    int d5 = 0xCF - floorNo * 8 - (cabin >> 4);       // 24ba: Y первого ряда (этаж+кабина лифта)
-    int rowIdx = 0;
-    while (d5 <= 0x98 && rowIdx < 46) { d5 += 0x10; ++rowIdx; }     // 24d2: верхний клип → скип рядов
-    while (d5 < 0xF8 && rowIdx < 47) {                              // 2500..2508
-        uint16_t rowAttr = g.roof[rowIdx++];
-        int col = d3 * 6, x = bx;                     // 24aa: слот = d3·12 байт (lsl#2 + lsl#1 каскадом) = 6 слов
-        while (col < 120 && g.slot[col] >= 0) {
-            int size = g.slot[col++];
-            int w = ((size >> 10) & 3) + 1, h = ((size >> 8) & 3) + 1;
-            blitSprite(g.bld, 48, (rowAttr & 0x7FF) - 0x515, x, d5, w, h,
-                       (rowAttr & 0x800) != 0, (rowAttr & 0x1000) != 0);
-            x += 0x20;
-        }
-        d5 += 0x10;
-    }
-    // СНАЙПЕР (244e): один 8×8, Y=0xC9, X=окно+0x10+d2 — поверх здания
-    if (s.active) {
-        int satX = s.window + 0x10 + d2;
-        s.scrX = satX;
-        int fi = (s.phase & ~1) >> 1; if (fi > 17) fi = 17;    // @265E: 18 слов (фазы 0..0x23)
-        uint16_t a = g.snipTile[fi];
-        blitSprite(g.bank, 46, (a & 0x7FF) - 0x545, satX, 0xC9, 1, 1,
-                   (a & 0x800) != 0, (a & 0x1000) != 0);
-    }
-    // ТРАССЕР (2948..2976): один спрайт из @297A по timer&7 — поверх всего low-слоя
-    if (s.tracerT) {
-        const int16_t* t = g.trac[s.tracerT & 7];
-        int size = (uint16_t)t[1];
-        int w = ((size >> 10) & 3) + 1, h = ((size >> 8) & 3) + 1;
-        uint16_t a = (uint16_t)t[2];
-        blitSprite(g.bank, 46, (a & 0x7FF) - 0x545, s.aimX + t[3], s.aimY + t[0], w, h,
-                   (a & 0x800) != 0, (a & 0x1000) != 0);
-    }
+inline uint32_t sampleExpanded(int x,int y) {
+    if (!ovOn()) return 0;
+    const auto& layer=lowLayer();
+    // Inputs are in 2x scene pixels relative to the native viewport.
+    x=(x+layer.padX*2)>>1;
+    y=(y+layer.padY*2)>>1;
+    if (unsigned(x)>=unsigned(layer.width) || unsigned(y)>=unsigned(layer.height)) return 0;
+    return layer.pixels[y*layer.width+x];
 }
 
 // Сэмпл low-оверлея для пикселя рендер-вью (x∈[0,W), y∈[0,H)); 0 = прозрачно.
@@ -289,7 +232,7 @@ inline uint32_t sampleLow(int x, int W, int y, int H) {
     int vx = (int)((int64_t)x * 256 / (W > 0 ? W : 1));
     int vy = (int)((int64_t)y * 80 / (H > 0 ? H : 1));
     if (vx < 0 || vx >= 256 || vy < 0 || vy >= 80) return 0;
-    return ovBuf()[vy * 256 + vx];
+    return sampleExpanded(2*vx,2*vy);
 }
 
 // Hi-pri (рикошеты 26da, pri=1): поверх готового кадра, В 3D-окно (vx,vy,vw,vh) — MD-вью

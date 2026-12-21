@@ -58,7 +58,9 @@ void options() {
     CHECK(megaScaling());
     CHECK(!hudCurrentFloor());
     hudCurrentFloor() = true;
+    presentAspect()=Aspect16x9;
     saveSettings("settings.ini", mv, turn, scale, fps, speed, fa, nc, ref, en, gm);
+    presentAspect()=AspectCRT;
     hudCurrentFloor() = false;
     megaScaling() = false;
     voiceOn() = true;
@@ -68,6 +70,8 @@ void options() {
     CHECK(loadSettings("settings.ini", mv, turn, scale, fps, speed, fa, nc, ref, en, gm));
     CHECK(megaScaling());
     CHECK(hudCurrentFloor());
+    CHECK(presentAspect()==Aspect16x9);
+    presentAspect()=AspectCRT;
     hudCurrentFloor() = false;
     megaScaling() = false;
     CHECK(pcmMusic() && pcmMusicVolume() == 0.35 && soundVolume() == 0.7);

@@ -1,4 +1,5 @@
 #pragma once
+#include "shading.hpp"
 #include <cstdint>
 #include <functional>
 
@@ -20,6 +21,6 @@ struct SpriteSource {
 
 void drawSmoothSprite(int width, int height, SpriteRect rect, SpriteSource source,
                       const Palette& palette,
-                      const std::function<const uint8_t*(int)>& shadeTable,
+                      const std::function<TexelLight(int)>& shadeTable,
                       const std::function<bool(int)>& occluded,
                       const std::function<void(int,int,uint32_t)>& put);

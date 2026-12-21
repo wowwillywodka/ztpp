@@ -23,7 +23,7 @@ int pixelBoundary(double edge, int limit) {
 
 void drawSmoothSprite(int width, int height, SpriteRect rect, SpriteSource source,
                       const Palette& palette,
-                      const std::function<const uint8_t*(int)>& shadeTable,
+                      const std::function<TexelLight(int)>& shadeTable,
                       const std::function<bool(int)>& occluded,
                       const std::function<void(int,int,uint32_t)>& put) {
     if (!(rect.width > 0 && rect.height > 0)) return;
@@ -45,7 +45,7 @@ void drawSmoothSprite(int width, int height, SpriteRect rect, SpriteSource sourc
     // wall test and light table. Sample one palette index per output pixel.
     for (int x = x0; x < x1; ++x, u += step) {
         if (occluded(x)) continue;
-        const auto* lut = shadeTable(x);
+        const auto light = shadeTable(x);
         const int column = std::clamp(int(u / stepUnit), 0, w - 1);
         const int sx = source.mirror ? w - 1 - column : column;
         const int shift = (sx & 1) ? 0 : 4;
@@ -55,8 +55,7 @@ void drawSmoothSprite(int width, int height, SpriteRect rect, SpriteSource sourc
                 ? frame->tiles[(sy/32)*(w/32) + sx/32].pairs[sy%32][(sx%32)/2]
                 : source.tile[sx/2*32 + sy];
             if (!((pair >> shift) & 15)) continue;
-            const int index = ((lut ? lut[pair] : pair) >> shift) & 15;
-            put(x, y, palette.c[index]);
+            put(x, y, light.color(palette,pair,shift,palette.c[0],x,y));
         }
     }
 }

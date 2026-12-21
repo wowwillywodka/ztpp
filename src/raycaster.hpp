@@ -7,6 +7,7 @@
 #pragma once
 #include "effect_sprite.hpp"
 #include "smooth_sprite.hpp"
+#include "custom_scene.hpp"
 #include "transit_view.hpp"
 #include "rom.hpp"
 #include "gfx.hpp"
@@ -296,6 +297,7 @@ inline bool ctElevArea(uint8_t ct){ return ct==0x31||ct==0x50||ct==0x54||ct==0x5
 // Лестничный наклон cabin по суб-позиции игрока (ZT @b51a: b612/b664/... задают $FF116E из subpos).
 // Возвращает false, если ct — не лестничная клетка.
 void rcOffsetEye(Camera& c);
+Camera rcSpriteEye(const Camera& eye, const Camera& camera);
 bool rcClampLiftPlayer(Camera& c, const Level& lvl);
 void rcCenterOnStair(Camera& c, const Level& lvl);
 int rcTickWalkingView(Camera& c); // Footstep event, or zero. Only the gameplay caller plays it.
@@ -885,7 +887,7 @@ inline void drawSpriteTile(int sw, int sh, double left, double top, double colum
             const int sourceRow = height <= 80 ? (2 * row + 1) * 16 / height :
                 firstRow + ((fraction + (row - skippedRows + 1) * step) >> 16);
             const uint8_t pair = readPair(sourceCol, sourceRow);
-            if (pair) put(x, y, shade(x, pair, lowNibble));  // only a whole zero byte is transparent
+            if (pair) put(x, y, shade(x, y, pair, lowNibble));  // only a whole zero byte is transparent
         }
     }
 }
@@ -902,7 +904,10 @@ template <typename Put, typename WallCloser, typename SX, typename ColH>
 inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& cam,
                                 const WallBank& obj, const Palette& wallPal,
                                 const ShadeRamps& ramps, bool doShade, int drawDist,
-                                Put put, WallCloser wallCloser, SX sx, ColH colH) {
+                                Put output, WallCloser wallCloser, SX sx, ColH colH, int halfAngle = 0,
+                                gameview::Shading shading = gameview::Shading::Original,
+                                const custom::Scene* customFx = nullptr,
+                                const gameview::FittedRamp* fittedSprites = nullptr) {
     const int ccx = (int)cam.px, ccy = (int)cam.py;
     struct Item {
         double f, l;
@@ -1040,19 +1045,55 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
     }
     // painter's: дальние раньше, ближние поверх (z-тест только против стен)
     if (items.empty()) return;
-    const auto* order = release ? &queue.drawOrder(cam, lvl, drawDist) : nullptr;
+    const auto* order = release ? &queue.drawOrder(cam, lvl, drawDist, halfAngle) : nullptr;
     if (!release) std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.f > b.f; });
 
-    const double horizon = SH * 0.5;
     const int frame = decorFrame();
-    const int env = lvl.env(cam.floor);
+    const int env = customFx ? customFx->env : lvl.env(cam.floor);
     const int beam = 56 + cam.bob.offsetX(2);
-    const bool flashlight = flActive() && !nvActive();
-    auto spritePair = [&](int x, int normal, uint8_t pair) {
-        const int column = x * 128 / SW;
-        const int b = flashlight && column >= beam && column < beam + 16 ? 0 : normal;
-        return g_spriteClut().band[b][pair];
+    const bool flashlight = flActive() && !nvActive() && (!customFx || !customFx->s.flashlight);
+    auto viewColumn = [&](int x) { return halfAngle ? 64 + int(std::floor((x - SW/2) / (customFx ? customFx->fx/64 : 4.))) : x * 128 / SW; };
+    auto inBeam = [&](int x) {
+        const int column = viewColumn(x);
+        return flashlight && column >= beam && column < beam + 16;
     };
+    auto spriteLight = [&](int normal, double depth, Palette& colors) -> TexelLight {
+        if (fittedSprites) {
+            double index=normal;
+            if (shading==gameview::Shading::Smooth && env && faSpriteBandRom())
+                index=(env==2 ? 6 : 1)+std::clamp((44.-faSpriteScaleC()/depth)/8.,0.,4.)+faSpriteBandAdj();
+            colors=fittedSprites->at(index);
+            TexelLight light;
+            light.fitted=&colors;
+            return light;
+        }
+        const auto& tables = g_spriteClut().band;
+        if (!nvActive()) {
+            if (shading == gameview::Shading::Off) return {};
+            if (shading == gameview::Shading::Distance) return TexelLight::distance(depth);
+            if (shading == gameview::Shading::OriginalSmooth && customFx && env && faSpriteBandRom()) {
+                const auto& s=customFx->s;
+                const double scale=faSpriteScaleC()/std::max(.001,depth)*s.rom_range/100.;
+                const double level=gameview::spriteLevel(scale,s.rom_smoothness/100.);
+                return TexelLight::bands(tables,12,(env==2 ? 6 : 1)+level+faSpriteBandAdj());
+            }
+            if (shading == gameview::Shading::Smooth && env && faSpriteBandRom()) {
+                // Centre the blends on the scale thresholds at 40, 32, 24 and 16.
+                double base = env == 2 ? 6 : 1;
+                double level = std::clamp((44.-faSpriteScaleC()/depth)/8.,0.,4.);
+                auto light = TexelLight::bands(tables,12,base + level + faSpriteBandAdj());
+                light.dither = customFx && customFx->s.shade_mode==2;
+                return light;
+            }
+        }
+        return {tables[normal]};
+    };
+    TexelLight beamLight{g_spriteClut().band[0]};
+    Palette beamColors;
+    if (fittedSprites && flashlight) {
+        beamColors=fittedSprites->at(0);
+        beamLight.fitted=&beamColors;
+    }
     uint8_t tile[32 * 32];
     // КЛАМП МАСШТАБА (ограничение железа eda0 0x12C): при f<clampF держим РАЗМЕР (S/cw) как на f=clampF —
     // MD не умеет hw-скейл спрайтов, софт-скейлер не растит их бесконечно у самого лица. Позиция — по реальному f.
@@ -1061,7 +1102,18 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
     const size_t drawCount = order ? order->size() : items.size();
     for (size_t i = 0; i < drawCount; ++i) {
         const auto& it = items[order ? (*order)[i] : i];
-        const double f = it.f, l = it.l;
+        const double f = customFx ? it.f*customFx->forwardScale + it.l*customFx->shear : it.f;
+        const double l = customFx ? it.l*customFx->lateralScale : it.l;
+        if (customFx && f<1./256) continue;
+        const double horizon = SH*.5 + (customFx ? (customFx->s.eye_height-.5)*colH(f) : 0.);
+        const auto tone=customFx ? customFx->tone(custom::Surface::Object,f,l) : custom::Tone{};
+        auto put=[&](int x,int y,uint32_t c) {
+            if (customFx && !inBeam(x)) {
+                c=customFx->apply(tone,c,x,y);
+                if (customFx->torch) c=customFx->illuminated(c,0xff000000u | ((c&0xfefefe)>>1)+0x7f7f7f,x,y);
+            }
+            output(x,y,c);
+        };
         const double fS = (f < fSizeMin) ? fSizeMin : f;        // f для РАЗМЕРА (кламп), не для позиции
         const double S  = colH(fS);                             // высота клетки (полной стены) на дистанции (клампнута)
         double cw = sx(fS, 0.5) - sx(fS, -0.5);  if (cw < 0) cw = -cw;   // ширина клетки (клампнута)
@@ -1078,13 +1130,16 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
         const double hz = horizon + pitchShift;
         const int band = doShade ? bandForHeight((int)(64.0 / f)) : 0;  // тот же банд, что у стены на f
         auto smoothDraw = [&](SpriteRect bounds, SpriteSource src, int normal, bool clut) {
+            if (customFx && src.frame) {
+                const double aspect = customFx->fx/(2*customFx->fy);
+                bounds.left=cx+(bounds.left-cx)*aspect;
+                bounds.width*=aspect;
+            }
+            Palette colors;
+            const auto light = clut ? spriteLight(normal,f,colors) : TexelLight{};
             drawSmoothSprite(SW, SH, bounds, src, wallPal,
-                [&](int x) -> const uint8_t* {
-                    if (!clut) return nullptr;
-                    const int col = x * 128 / SW;
-                    return g_spriteClut().band[flashlight && col >= beam && col < beam + 16 ? 0 : normal];
-                },
-                [&](int x) { return wallCloser(x, it.wallDepth); }, put);
+                [&](int x) { return clut && inBeam(x) ? beamLight : light; },
+                [&](int x) { return wallCloser(x, customFx ? f : it.wallDepth); }, put);
         };
         // ПЕНА ОГНЕТУШИТЕЛЯ: ФОРМА декор-тайла 0 (как ZT draw 0x14272), но огненные индексы РЕМАПЛЮ в сине-белую пену
         // (ZT рисует тот же тайл палитра-линией 0x20d2 = голубой, а не 0x20f2 = огонь). Размер квадрат wFrac·S/16.
@@ -1127,7 +1182,7 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
                 const double origin = (faTransitZT() || cam.elevState != 0)
                     ? horizon + colH(1) / 64 * scale * (cam.pitch / 64 + .5 - lift)
                     : hz + colH(1) / 64 * scale * (.5 - lift);
-                const double unit = SH / 80. * faSpriteSizeK() / ZT_SPRITE_SIZE;
+                const double unit = (halfAngle ? colH(1)/64 : SH / 80.) * faSpriteSizeK() / ZT_SPRITE_SIZE;
                 const int shade = nvActive() ? 11 : faSpriteBandRom() ? bandForSprite(f, env) : band;
                 smoothDraw(spriteFrameRect(es, cx, origin, scale, unit), {&es, nullptr, false},
                            std::clamp(shade + faSpriteBandAdj(), 0, 11), faSpriteClut() && g_spriteClut().ok);
@@ -1149,9 +1204,9 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
                 rows = std::max(1, htile) * std::max(1, es.h / 32);
                 // $1BCAA counts byte columns and individual scanlines.
                 const double size = faSpriteSizeK() / (ztReleaseEffects() ? ZT_SPRITE_SIZE : 2.0);
-                const double unit = (SH / 80.0) * size;
+                const double unit = (halfAngle ? colH(1)/64 : SH / 80.0) * size;
                 height = rows * unit;
-                width = columns * 2 * unit;
+                width = columns * 2 * unit * (customFx ? customFx->fx/(2*customFx->fy) : 1);
             } else {
                 double K = 0.375 * S;                                       // старый плавный float-скейл
                 height = (es.h / 32.0) * K; width = (es.w / 32.0) * K;
@@ -1178,6 +1233,8 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
                 if ((env != 0 || nvActive()) && nativeDepth < 8) continue;
                 const int shade = nvActive() ? 11 : faSpriteBandRom() ? bandForSprite(f, env) : band;
                 const int normal = std::clamp(shade + faSpriteBandAdj(), 0, 11);
+                Palette colors;
+                const auto light = spriteLight(normal,f,colors);
                 const int tileW = columns / (es.w / 32), tileH = rows / (es.h / 32);
                 const double colPx = width / columns, linePx = height / rows;
                 for (int ty = 0; ty < es.h / 32; ++ty) for (int tx = 0; tx < es.w / 32; ++tx) {
@@ -1188,9 +1245,8 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
                         colPx, linePx, tileW, tileH, false,
                         [&](int col, int row) { return tile.pairs[row][col]; },
                         put, [&](int x) { return wallCloser(x, f); },
-                        [&](int x, uint8_t pair, bool low) {
-                            const uint8_t value = spritePair(x, normal, pair);
-                            return wallPal.c[low ? value & 15 : value >> 4];
+                        [&](int x, int y, uint8_t pair, bool low) {
+                            return (inBeam(x) ? beamLight : light).color(wallPal,pair,low ? 0 : 4,wallPal.c[0],x,y);
                         });
                 }
                 continue;
@@ -1207,7 +1263,7 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
             // CLUT-ШЕЙД спрайта (eda0/0x10d1be, как стены): сырой тексель → байт(2 текселя) → CLUT[band][byte] → пал.
             const bool useClut = faSpriteClut() && g_spriteClut().ok && !es.tiles.empty() && (!it.burned || ztReleaseEffects());
             // band спрайта: ROM-формула (ed50: освещение этажа + scale) ЛИБО как стена (bandForHeight).
-            int sband = faSpriteBandRom() ? bandForSprite(f, lvl.envT[cam.floor]) : band;
+            int sband = faSpriteBandRom() ? bandForSprite(f, env) : band;
             sband += faSpriteBandAdj(); if (sband < 0) sband = 0; if (sband > 11) sband = 11;
             for (int ix = ix0; ix <= ix1; ++ix) {
                 if (wallCloser(ix, f)) continue;
@@ -1237,7 +1293,7 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
         // band для спрайтового CLUT-шейда декора (по освещению этажа + scale, как враги; ZT eda0 CLUT 0x10d1be)
         const bool decClut = faDecorSpriteClut() && g_spriteClut().ok;
         int sbandD = band;
-        if (decClut) { sbandD = faSpriteBandRom() ? bandForSprite(f, lvl.envT[cam.floor]) : band;
+        if (decClut) { sbandD = faSpriteBandRom() ? bandForSprite(f, env) : band;
                        sbandD += faSpriteBandAdj(); if (sbandD < 0) sbandD = 0; if (sbandD > 11) sbandD = 11; }
         if (it.mapClass || it.explosionShift >= 0 || it.effect != EffectSprite::Legacy) {
             const double exactDepth = it.mapClass ? 64.0 / f : std::min(300., 64.0 / fS);
@@ -1245,6 +1301,8 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
             const bool distanceCutoff = ztReleaseEffects() ? (env != 0 || nvActive()) : doShade;
             if (distanceCutoff && depth < 8) continue;
             if (ztReleaseEffects() && nvActive()) sbandD = 11;
+            Palette colors;
+            const auto light = spriteLight(sbandD,f,colors);
             const double rowPx = colH(1.0) / 64.0;
             const double columnPx = std::abs(sx(1.0, 1.0) - sx(1.0, 0.0)) / 64.0;
             if (columnPx <= 0 || rowPx <= 0) continue;
@@ -1297,8 +1355,10 @@ inline void drawDecorBillboards(int SW, int SH, const Level& lvl, const Camera& 
                         return i < obj.data.size() ? obj.data[i] : uint8_t(0);
                     },
                     put, [&](int x) { return wallCloser(x, f); },
-                    [&](int x, uint8_t pair, bool low) {
-                        if (decClut) pair = ztReleaseEffects() ? spritePair(x, sbandD, pair) : g_spriteClut().band[sbandD][pair];
+                    [&](int x, int y, uint8_t pair, bool low) {
+                        if (decClut && release)
+                            return (inBeam(x) ? beamLight : light).color(wallPal,pair,low ? 0 : 4,wallPal.c[0],x,y);
+                        if (decClut) pair = g_spriteClut().band[sbandD][pair];
                         const uint8_t idx = low ? (pair & 15) : (pair >> 4);
                         return wallPal.c[decClut ? idx : ramps.map(idx, band, !low, doShade)];
                     });

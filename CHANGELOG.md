@@ -4,7 +4,7 @@
 
 ## English
 
-### 0.8.1 — Release candidate
+### 0.8.1
 
 Changes since [demo 0.8](https://github.com/wowwillywodka/ztpp/releases/tag/demo-v0.8).
 
@@ -20,7 +20,9 @@ Changes since [demo 0.8](https://github.com/wowwillywodka/ztpp/releases/tag/demo
 - Added English and Russian menus to the launcher and game. The interface language is independent of the ROM.
 - Added SDL2 gamepad support with four editable presets, Modern and Classic controls, adjustable dead zones, vibration and a test screen. Modern movement carries speed into a strafe, reaches full speed in two ticks and stops when you release the stick.
 - Added **Mega Scaling** for smooth, sharp movement and resizing of enemies, scenery and pickups. Enable it in **Options → Video** and set the frame limit above the gameplay rate.
-- Added 16:10 display support and removed the render scale control that could push the window off screen. New profiles default to 12 Hz gameplay.
+- Added **RealGecko** and **Customizable** views with a compact HUD, extended panoramas and adjustable mini-map placement, size and transparency. Press **F6** to edit the camera, lighting and HUD and save up to eight presets.
+- Added **Options → Load Game** on the title screen for all five save slots and the quicksave.
+- Added 16:10 and 16:9 display support and removed the render scale control that could push the window off screen. New profiles default to 12 Hz gameplay.
 - Added **Enemy Count → Current Floor** to include dormant enemies on the floor you are visiting. **Original** remains the default and follows the first unsecured floor.
 
 #### Sound
@@ -41,7 +43,7 @@ See the [setup guide](README.md) for ROM locations, gamepad bindings and music f
 
 ## Русский
 
-### 0.8.1 — релиз-кандидат
+### 0.8.1
 
 Изменения с [демоверсии 0.8](https://github.com/wowwillywodka/ztpp/releases/tag/demo-v0.8).
 
@@ -57,7 +59,9 @@ See the [setup guide](README.md) for ROM locations, gamepad bindings and music f
 - В лаунчере и игре можно выбрать русский или английский язык меню независимо от языка ROM.
 - Добавлена поддержка геймпадов через SDL2. Доступны четыре настраиваемых профиля, режимы Modern и Classic, настройка стиков, вибрация и экран проверки. В Modern персонаж сохраняет скорость при переходе в стрейф, разгоняется за два тика и останавливается при отпускании стика.
 - **Mega Scaling** делает движение и масштабирование врагов, декораций и предметов плавными, сохраняя чёткие пиксели. Включите режим в **Настройки → Видео** и выставьте лимит кадров выше частоты игровой логики.
-- Добавлено соотношение сторон 16:10. Убрана настройка масштаба рендеринга, из-за которой окно могло выйти за границы экрана. В новых профилях частота игровой логики по умолчанию составляет 12 Гц.
+- Добавлены виды **RealGecko** и **Настраиваемый** с компактной панелью и расширенными панорамами. У мини-карты можно менять положение, размер и прозрачность. В редакторе **F6** доступны настройки камеры, освещения и интерфейса, а также восемь слотов для пресетов.
+- В опциях на титульном экране появился пункт **Загрузить** с доступом к пяти обычным сохранениям и одному быстрому.
+- Добавлены форматы экрана 16:10 и 16:9. Убрана настройка масштаба рендеринга, из-за которой окно могло выйти за границы экрана. В новых профилях частота игровой логики по умолчанию составляет 12 Гц.
 - Счётчик врагов можно переключить на текущий этаж с учётом ещё не активированных противников. По умолчанию он показывает первый незачищенный этаж, как в оригинале.
 
 #### Звук
