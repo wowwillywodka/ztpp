@@ -18,7 +18,7 @@ stairs, elevators and the Underground subway sequence.
 
 ![Zero Tolerance in ZTPP with the original HUD, radar and inventory](screenshot.png)
 
-[Quick start](#quick-start) · [ROMs and saves](#roms-and-saves) · [Keyboard and mouse](#keyboard-and-mouse) · [Display](#display-and-gameplay) · [Audio](#audio) · [Gamepads](#gamepads) · [Project goals](#project-goals)
+[Quick start](#quick-start) · [ROMs and saves](#roms-and-saves) · [Keyboard and mouse](#keyboard-and-mouse) · [Display](#display-and-gameplay) · [Audio](#audio) · [Custom music](#custom-music) · [Gamepads](#gamepads) · [Project goals](#project-goals)
 
 ## Quick start
 
@@ -205,22 +205,56 @@ Each game profile keeps its own settings.
 
 ### Custom music
 
-Turn on **PCM MUSIC** in the launcher or **Options → Audio**. It defaults to off for each game.
-Keep **Sound** and **Music** on. Place the folders beside the executable or beside `ztpp.app`
-on macOS. For example, a local build can use `build/zt/title.mp3` and `build/ztu/ep1.ogg`.
+**Try one track first.** To replace the Zero Tolerance title music, put an MP3
+at `zt/title.mp3` and enable **PCM MUSIC**. You should hear it on the title
+screen and during briefings. Episodes keep their FM music unless you add more files.
 
-| Folder | File names without extensions |
-| --- | --- |
-| `zt/` | `title`, `ep1`, `ep2`, `ep3`, `ending`, `gameover`, `elevator` |
-| `ztu/` | `title`, `briefing`, `ep1`, `ending`, `gameover`, `elevator` |
+1. Next to `ztpp.exe` on Windows or `ztpp` on macOS and Linux, create **`zt/`**
+   for Zero Tolerance or **`ztu/`** for Underground. If you use `ztpp.app`, put the
+   folders alongside the app. The German edition, supported translations and ZT
+   level hacks share `zt/`.
+2. Copy your tracks into the matching folder. Use the lowercase names below
+   with **MP3**, **WAV** or **Ogg Vorbis** files. You can mix formats.
+3. Select your ROM in the launcher. Enable **Sound**, **Music** and **PCM MUSIC**,
+   then press **Play**. In game, use **Options → Audio** and **Save Settings**.
+   PCM MUSIC starts off for each profile and works with both YM2612 modes.
+4. Adjust **PCM Volume** for file playback. It defaults to **33%** of the master
+   volume and ranges from 0 to 100%. It leaves FM music, speech and effects unchanged.
 
-For each segment the port tries `.mp3`, `.wav`, then `.ogg` (Vorbis) and loops the first playable
-file. If none plays, that segment keeps its original ROM music. ZT uses `title` for its briefings
-as well. ZTU uses `briefing` for its briefings, including the subway intro. Both YM2612 modes support PCM MUSIC.
+Example Windows installation with a partial soundtrack
 
-With **PCM MUSIC** on, **PCM Volume** adjusts custom tracks from 0 to 100% of the master
-volume. Each game remembers its own level, initially 33%. The slider leaves ROM music, speech
-and sound effects unchanged.
+```text
+ztpp-win/
+├── ztpp.exe
+├── SDL2.dll
+├── zt/
+│   ├── title.mp3
+│   ├── ep1.ogg
+│   └── elevator.wav
+└── ztu/
+    ├── briefing.ogg
+    └── ep1.mp3
+```
+
+| When it plays | Zero Tolerance | Underground |
+| --- | --- | --- |
+| Title screen | `zt/title.mp3` | `ztu/title.mp3` |
+| Briefings, including the Underground subway intro | `zt/title.mp3` | `ztu/briefing.mp3` |
+| Episode 1 | `zt/ep1.mp3` | `ztu/ep1.mp3` |
+| Episode 2 | `zt/ep2.mp3` | — |
+| Episode 3 | `zt/ep3.mp3` | — |
+| Elevator | `zt/elevator.mp3` | `ztu/elevator.mp3` |
+| Game over | `zt/gameover.mp3` | `ztu/gameover.mp3` |
+| Ending | `zt/ending.mp3` | `ztu/ending.mp3` |
+
+Every `.mp3` in the table can also be a `.wav` or `.ogg`. For each cue, ZTPP
+tries **MP3 → WAV → OGG** and loops the first playable file. If none works,
+only that cue falls back to the original ROM music.
+
+**Still hearing FM?** Check that the music folder is next to the executable,
+that PCM MUSIC is enabled for the selected ROM and that Windows hasn't hidden
+a second extension such as `ep1.mp3.mp3`. After replacing a file, switch PCM MUSIC
+off and back on to reload the current track.
 
 ## Gamepads
 
@@ -374,7 +408,7 @@ Dual YM2612 и своя музыка.
 
 ![Zero Tolerance в ZTPP с оригинальной приборной панелью, радаром и инвентарём](screenshot.png)
 
-[Быстрый старт](#быстрый-старт) · [Сохранения](#rom-и-сохранения) · [Клавиатура и мышь](#клавиатура-и-мышь) · [Изображение](#изображение-и-игровой-процесс) · [Звук](#звук) · [Геймпады](#геймпады) · [Цели проекта](#цели-проекта)
+[Быстрый старт](#быстрый-старт) · [Сохранения](#rom-и-сохранения) · [Клавиатура и мышь](#клавиатура-и-мышь) · [Изображение](#изображение-и-игровой-процесс) · [Звук](#звук) · [Своя музыка](#своя-музыка) · [Геймпады](#геймпады) · [Цели проекта](#цели-проекта)
 
 ## Быстрый старт
 
@@ -576,24 +610,58 @@ SeregaZ и все три таблицы уровней ZMAP. Успешная п
 
 ### Своя музыка
 
-Включите параметр **Музыка PCM** в лаунчере или в разделе **Настройки → Звук**. По умолчанию эта настройка выключена
-для каждой игры. **Звук** и **Музыка** должны быть включены. Папки положите рядом с исполняемым
-файлом или рядом с `ztpp.app` на macOS. Для локальной сборки подойдут, например,
-`build/zt/title.mp3` и `build/ztu/ep1.ogg`.
+**Для проверки хватит одного трека.** Положите MP3-файл в `zt/title.mp3`
+и включите опцию **Музыка PCM**. В Zero Tolerance он заиграет на титульном экране
+и во время брифингов. В самих эпизодах останется оригинальная FM-музыка.
 
-| Папка | Имена файлов без расширения |
-| --- | --- |
-| `zt/` | `title`, `ep1`, `ep2`, `ep3`, `ending`, `gameover`, `elevator` |
-| `ztu/` | `title`, `briefing`, `ep1`, `ending`, `gameover`, `elevator` |
+1. Рядом с `ztpp.exe` в Windows или `ztpp` в macOS и Linux создайте папку **`zt/`**
+   для Zero Tolerance или **`ztu/`** для Underground. Если используете `ztpp.app`,
+   создайте папки рядом с приложением. Немецкая версия, поддерживаемые переводы
+   и хаки уровней ZT используют общую папку `zt/`.
+2. Скопируйте треки в нужную папку. Назовите файлы строчными буквами по таблице
+   ниже. Поддерживаются **MP3**, **WAV** и **Ogg Vorbis**. Форматы можно сочетать.
+3. Выберите ROM в лаунчере. Включите опции **Звук**, **Музыка** и **Музыка PCM**,
+   затем нажмите **Играть**. Эти же опции доступны в игре в разделе
+   **Настройки → Звук**. После изменения параметров нажмите **Сохранить настройки**.
+   По умолчанию музыка PCM выключена для каждого профиля. Она работает в обоих режимах YM2612.
+4. Настройте **Громкость PCM**. Диапазон ползунка — от 0 до 100% общей громкости,
+   начальное значение — **33%**. Громкость FM-музыки, речи и эффектов останется прежней.
 
-Для каждого сегмента порт проверяет по очереди `.mp3`, `.wav` и `.ogg` (Vorbis) и зацикливает
-первый подходящий файл. Если файлы отсутствуют или не читаются, для этого сегмента звучит
-оригинальная музыка из ROM. В ZT на брифингах звучит `title`. В ZTU для брифингов, включая
-вступление в метро, используется `briefing`. PCM MUSIC работает в обоих режимах YM2612.
+Пример для Windows с частичной заменой музыки
 
-После включения этой функции ползунок **Громкость PCM** задаёт громкость треков из файлов
-от 0 до 100% общей громкости. У каждой игры свой уровень, по умолчанию 33%. Громкость музыки
-из ROM, речи и эффектов этот ползунок не меняет.
+```text
+ztpp-win/
+├── ztpp.exe
+├── SDL2.dll
+├── zt/
+│   ├── title.mp3
+│   ├── ep1.ogg
+│   └── elevator.wav
+└── ztu/
+    ├── briefing.ogg
+    └── ep1.mp3
+```
+
+| Когда звучит музыка | Zero Tolerance | Underground |
+| --- | --- | --- |
+| Титульный экран | `zt/title.mp3` | `ztu/title.mp3` |
+| Брифинги, включая вступление в метро в Underground | `zt/title.mp3` | `ztu/briefing.mp3` |
+| Эпизод 1 | `zt/ep1.mp3` | `ztu/ep1.mp3` |
+| Эпизод 2 | `zt/ep2.mp3` | — |
+| Эпизод 3 | `zt/ep3.mp3` | — |
+| Лифт | `zt/elevator.mp3` | `ztu/elevator.mp3` |
+| Поражение | `zt/gameover.mp3` | `ztu/gameover.mp3` |
+| Концовка | `zt/ending.mp3` | `ztu/ending.mp3` |
+
+Вместо любого `.mp3` из таблицы можно использовать `.wav` или `.ogg`. Для каждой сцены
+порт проверяет файлы в порядке **MP3 → WAV → OGG** и зацикливает первый, который
+удалось воспроизвести. Если подходящего файла нет, только для этой сцены звучит
+оригинальная музыка из ROM.
+
+**Всё ещё слышна FM-музыка?** Проверьте, что папка с музыкой лежит рядом с исполняемым
+файлом, а «Музыка PCM» включена для выбранного ROM. В Windows включите отображение
+расширений, чтобы исключить двойное расширение вроде `ep1.mp3.mp3`. После замены файла
+выключите и снова включите «Музыку PCM», чтобы перезагрузить текущий трек.
 
 ## Геймпады
 
